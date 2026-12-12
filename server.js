@@ -156,6 +156,113 @@ const offerLimiter = rateLimit({
   }
 
   // =======================================================
+  // 💸 REFUNDS — the one place that talks to Razorpay
+  // =======================================================
+  // Every cancel flow refunds through sendRefund(). Why it exists:
+  //
+  //  - Razorpay can reject a refund long after the booking was cancelled — most
+  //    often because the account balance has already been settled out to the
+  //    bank. That error used to be caught, written to the booking, and never
+  //    looked at again, so the money had to be sent by hand.
+  //  - It asks Razorpay how much of the payment is ALREADY refunded before it
+  //    sends anything, so a retry — or a refund sent by hand from the dashboard
+  //    — can never pay the customer twice.
+  //  - It always leaves the booking in a state that says what happened:
+  //    initiated / processed / failed / needs_review / not_applicable. Only
+  //    "failed" and "pending" are retried, so that queue drains instead of
+  //    growing forever.
+  //
+  // dryRun: true answers what WOULD happen, Razorpay's own reason included,
+  // without moving any money. Pass bookingRef: null to leave the doc untouched.
+
+  const REFUND_MAX_ATTEMPTS = 6;
+
+  async function sendRefund({ bookingRef, bookingId, paymentId, amountRupees, reason, dryRun = false }) {
+    const stamp = () => admin.firestore.FieldValue.serverTimestamp();
+    const save = async (data) => {
+      if (!bookingRef || dryRun) return;
+      await bookingRef.update(data).catch((e) =>
+        console.warn("refund state save failed (nonfatal) - server.js", e.message));
+    };
+
+    if (!paymentId) {
+      await save({ refundStatus: "not_applicable" });
+      return { ok: false, state: "not_applicable", error: "This booking has no online payment to refund." };
+    }
+
+    const wantPaise = Math.round(Number(amountRupees || 0) * 100);
+    if (!(wantPaise > 0)) {
+      await save({ refundStatus: "needs_review", refundError: `Refund amount worked out to ₹${amountRupees}` });
+      return { ok: false, state: "needs_review", error: `Refund amount worked out to ₹${amountRupees} — nothing was sent.` };
+    }
+
+    // ── What does Razorpay already know about this payment? ──
+    let captured = 0, refundedAlready = 0, payStatus = "unknown";
+    try {
+      const p = await razorpay.payments.fetch(paymentId);
+      captured        = Number(p.amount || 0);
+      refundedAlready = Number(p.amount_refunded || 0);
+      payStatus       = p.status || "unknown";
+    } catch (e) {
+      const msg = errMsg(e);
+      await save({ refundStatus: "failed", refundError: `Could not read the payment: ${msg}`, refundFailedAt: stamp() });
+      return { ok: false, state: "failed", error: `Could not read the payment from Razorpay: ${msg}` };
+    }
+
+    // Already paid back — by an earlier attempt, or by hand from the dashboard.
+    if (refundedAlready >= wantPaise) {
+      await save({
+        refundStatus:       "processed",
+        refundAmount:       refundedAlready / 100,
+        refundNote:         "already_refunded_at_razorpay",
+        refundError:        admin.firestore.FieldValue.delete(),
+        refundReconciledAt: stamp(),
+      });
+      return { ok: true, state: "already_refunded", amount: refundedAlready / 100, paymentStatus: payStatus };
+    }
+
+    const sendPaise = Math.min(wantPaise, captured - refundedAlready);
+    if (!(sendPaise > 0)) {
+      const detail = `captured ₹${captured / 100}, already refunded ₹${refundedAlready / 100}`;
+      await save({ refundStatus: "needs_review", refundError: detail });
+      return { ok: false, state: "needs_review", error: `Nothing left to refund on this payment (${detail}).` };
+    }
+
+    if (dryRun) {
+      return {
+        ok: true, state: "would_refund", amount: sendPaise / 100, paymentStatus: payStatus,
+        detail: `captured ₹${captured / 100}, already refunded ₹${refundedAlready / 100}`,
+      };
+    }
+
+    try {
+      const refund = await razorpay.payments.refund(paymentId, {
+        amount: sendPaise,
+        notes:  { bookingId: String(bookingId || ""), reason: String(reason || "").slice(0, 250) },
+        speed:  "normal",
+      });
+      await save({
+        refundId:        refund.id,
+        refundStatus:    "initiated",
+        refundAmount:    sendPaise / 100,
+        refundError:     admin.firestore.FieldValue.delete(),
+        refundInitiated: stamp(),
+      });
+      return { ok: true, state: "initiated", refundId: refund.id, amount: sendPaise / 100 };
+    } catch (e) {
+      const msg = errMsg(e);
+      console.error("Refund rejected by Razorpay - server.js", bookingId, msg);
+      await save({
+        refundStatus:   "failed",
+        refundError:    msg,
+        refundFailedAt: stamp(),
+        refundAttempts: admin.firestore.FieldValue.increment(1),
+      });
+      return { ok: false, state: "failed", error: msg };
+    }
+  }
+
+  // =======================================================
   // ✅ HELPERS
   // =======================================================
   function parseHour(slot) {
@@ -2434,30 +2541,28 @@ const offerLimiter = rateLimit({
       releaseOfferUse(bookingId, booking);
  
     // ── Auto refund the full online amount ──
-    let refundId = null, refundNote = "no_refund";
-    if (wasOnline && refundAmount > 0) {
-      try {
-        const refund = await razorpay.payments.refund(paymentId, {
-          amount: refundAmount * 100,
-          notes:  { bookingId, reason: `Owner cancelled: ${reason}` },
-          speed:  "normal",
-        });
-        refundId   = refund.id;
-        refundNote = "refund_initiated";
-        await bookingRef.update({
-          refundId, refundStatus: "initiated",
-          refundInitiated: admin.firestore.FieldValue.serverTimestamp(),
-        });
-          } catch (refundErr) {
-        const msg = errMsg(refundErr);
-        console.error("Owner cancel refund failed: - server.js:2453", msg);
-        try {
-          await bookingRef.update({ refundStatus: "failed", refundError: msg });
-        } catch (e) {
-          console.warn("refundError save failed (nonfatal): - server.js:2457", e.message);
-        }
-        refundNote = "refund_failed";
-      }
+    // sendRefund() is the single place that talks to Razorpay. It checks what
+    // has already been refunded on this payment first, writes the real reason
+    // onto the booking when Razorpay says no, and leaves it in a state the
+    // retry sweeper can pick up.
+    //
+    // The cancellation itself is already saved above, so a refund that fails
+    // here must NOT fail the whole request — it has to be reported honestly
+    // instead. That is what refundOk carries back to the app.
+    let refundId = null, refundNote = "not_applicable", refundOk = false;
+    let refundError = null, refundSent = 0;
+    if (wasOnline) {
+      const r = await sendRefund({
+        bookingRef, bookingId, paymentId,
+        amountRupees: refundAmount,
+        reason: `Owner cancelled: ${reason}`,
+      });
+      refundId    = r.refundId || null;
+      refundNote  = r.state;
+      refundOk    = r.ok;
+      refundError = r.error || null;
+      refundSent  = Number(r.amount || 0);
+      if (!r.ok) console.error("Owner cancel: refund NOT sent - server.js", bookingId, r.state, r.error);
     }
  
     // ── Reverse pending coins + refund redeemed coins (never blocks the response) ──
@@ -2578,17 +2683,21 @@ const offerLimiter = rateLimit({
  
     // ── Notify the user ──
     sendPushToUser(booking.userId, "❌ Booking Cancelled by Venue",
-      wasOnline && refundAmount > 0
-        ? `Your booking at ${booking.turfName} on ${booking.dateString} was cancelled by the venue. Reason: ${reason}. ₹${refundAmount} refund initiated (5–7 business days).`
+      refundOk && refundSent > 0
+        ? `Your booking at ${booking.turfName} on ${booking.dateString} was cancelled by the venue. Reason: ${reason}. ₹${refundSent} refund initiated (5–7 business days).`
         : `Your booking at ${booking.turfName} on ${booking.dateString} was cancelled by the venue. Reason: ${reason}.`,
       { screen: "bookings", bookingId }
     );
  
     return res.json({
-      success: true, bookingId, refundStatus: refundNote, refundAmount, refundId,
-      message: wasOnline && refundAmount > 0
-        ? `Booking cancelled. ₹${refundAmount} refund initiated to the customer.`
-        : "Booking cancelled successfully.",
+      success: true, bookingId,
+      refundStatus: refundNote, refundOk, refundId, refundError,
+      refundAmount: refundSent || refundAmount,
+      message: refundOk && refundSent > 0
+        ? `Booking cancelled. ₹${refundSent} refund initiated to the customer.`
+        : wasOnline
+          ? `Booking cancelled — but the refund did NOT go through: ${refundError || refundNote}. It will be retried automatically.`
+          : "Booking cancelled successfully.",
     });
   } catch (err) {
     console.error("ownercancelbooking error: - server.js:2594", err);
@@ -3293,10 +3402,11 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
   // =======================================================
   const LEAGUE_FORMATS = ["round_robin", "knockout", "groups_knockout"];
 
-  app.post("/create-league", adminActionLimiter, requireLeagueOwnerOrAdmin, async (req, res) => {
+  app.post("/create-league", leagueHostLimiter, requireLeagueOwnerOrAdmin, async (req, res) => {
     try {
       const { name, sport, format, city, venue, description, startDate, registrationDeadline,
-              entryFee, maxTeams, prizePoolPercent, hostType } = req.body;
+              entryFee, maxTeams, prizePoolPercent, hostType,
+              season, endDate, groups, logoUrl, qualifyPerGroup, pointsWin, pointsDraw } = req.body;
       const ht = hostType === "open" ? "open" : "managed";
 
       if (!name || !String(name).trim()) return res.status(400).json({ success: false, error: "League name is required." });
@@ -3317,8 +3427,12 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
       }
       if (isNaN(prize) || prize < 0 || prize > 100) return res.status(400).json({ success: false, error: "Prize pool % must be 0–100." });
 
+      const extra = leagueExtras({ season, endDate, groups, logoUrl, qualifyPerGroup, pointsWin, pointsDraw }, format);
+      if (extra.error) return res.status(400).json({ success: false, error: extra.error });
+
       const ref = db.collection("leagues").doc();
       await ref.set({
+        ...extra.fields,
         name: String(name).trim(), sport: String(sport).trim(), format, hostType: ht,
         city: String(city).trim(), venue: venue ? String(venue).trim() : "",
         description: description ? String(description).trim() : "",
@@ -3342,7 +3456,7 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
   // ─────────────────────────────────────────────────────────────────────────────
   app.post("/add-team", requireLeagueOwnerOrAdmin, async (req, res) => {
     try {
-      const { leagueId, name, captainName, players, iconName, iconColor } = req.body;
+      const { leagueId, name, captainName, players, iconName, iconColor, logoUrl } = req.body;
 
       if (!leagueId) return res.status(400).json({ error: "leagueId required" });
       if (!name || !String(name).trim()) return res.status(400).json({ error: "Team name required" });
@@ -3366,8 +3480,12 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
       const leagueSnap = await leagueRef.get();
       if (!leagueSnap.exists) return res.status(404).json({ error: "League not found" });
       if (req.callerRole !== "admin" && leagueSnap.data().organizerId !== req.callerUid) {
-    return res.status(403).json({ error: "You don't manage this league" });
-  }
+        return res.status(403).json({ error: "You don't manage this league" });
+      }
+      const maxT = Number(leagueSnap.data().maxTeams || 0);
+      if (maxT > 0 && Number(leagueSnap.data().teamCount || 0) >= maxT) {
+        return res.status(400).json({ error: `This league is full (${maxT} teams).` });
+      }
 
       // ── Build clean player list ───────────────────────────────────────────────
       // players is an array of: { name, uid?, playonId? }
@@ -3389,6 +3507,9 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
         .filter((p) => p.uid)
         .map((p) => p.uid);
 
+      const dup = await findPlayerInOtherTeam(leagueId, playerUids, null);
+      if (dup) return res.status(400).json({ error: dup });
+
       // ── Write the team document ───────────────────────────────────────────────
       const teamRef = db.collection("leagueTeams").doc();
       await teamRef.set({
@@ -3397,6 +3518,7 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
         captainName: captainName ? String(captainName).trim() : "",
         iconName:    cleanIconName,
         iconColor:   cleanIconName ? cleanIconColor : null,
+        logoUrl:     cleanHttpsUrl(logoUrl),
         players:     cleanPlayers,
         playerUids,               // ← new field — uids of linked players only
         playerCount: cleanPlayers.length,
@@ -3420,7 +3542,7 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
     }
   });
 
-  app.post("/add-match", adminActionLimiter, requireLeagueOwnerOrAdmin, async (req, res) => {
+  app.post("/add-match", leagueHostLimiter, requireLeagueOwnerOrAdmin, async (req, res) => {
     try {
       const { leagueId, teamAId, teamBId, date, startTime, endTime, venue } = req.body;
       if (!leagueId) return res.status(400).json({ success: false, error: "leagueId is required." });
@@ -3453,6 +3575,9 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
         startTime: startTime ? String(startTime).trim() : "",
         endTime:   endTime   ? String(endTime).trim()   : "",
         venue:     venue     ? String(venue).trim()     : "",
+        ...matchStageFields(req.body),
+        teamALogoUrl: a.logoUrl || null, teamBLogoUrl: b.logoUrl || null,
+        leagueName: league.name || "", leagueLogoUrl: league.logoUrl || null, format: league.format || "",
         status: "scheduled", scoreA: 0, scoreB: 0, winnerId: null,
         organizerId: league.organizerId || null, sport: league.sport || "",
         createdAt: admin.firestore.FieldValue.serverTimestamp(),
@@ -3564,7 +3689,14 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
       });
 
       // ── Stats engine: only runs on completion ─────────────────────────────
-      if (newStatus === "completed" && match.status !== "completed" && match.teamAId && match.teamBId) {
+      // The cricket scorer credits players itself and marks matchScoring.statsApplied.
+      let scorerDidStats = false;
+      try {
+        const scSnap = await db.collection("matchScoring").doc(matchId).get();
+        scorerDidStats = scSnap.exists && scSnap.data().statsApplied === true;
+      } catch { /* treat as not applied */ }
+
+      if (!scorerDidStats && newStatus === "completed" && match.status !== "completed" && match.teamAId && match.teamBId) {
         const resultA = sA > sB ? "win" : sA < sB ? "loss" : "draw";
         const resultB = sA > sB ? "loss" : sA < sB ? "win" : "draw";
 
@@ -3612,6 +3744,403 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
       res.json({ success: true });
     } catch (e) {
       console.error("updatematchscore error: - server.js:3614", e);
+      res.status(400).json({ success: false, error: e.message });
+    }
+  });
+
+  // =======================================================
+  // 🏆 LEAGUE MANAGEMENT — edit / delete / bulk fixtures
+  // Every write checks that the caller runs the league (or is admin).
+  // =======================================================
+  function cleanHttpsUrl(u) {
+    const t = String(u || "").trim();
+    return /^https:\/\/\S{4,500}$/.test(t) ? t : null;
+  }
+
+  // Optional league settings shared by create and update.
+  function leagueExtras(b, format) {
+    const fields = {};
+    if (b.season !== undefined)  fields.season  = String(b.season || "").trim().slice(0, 40);
+    if (b.endDate !== undefined) fields.endDate = String(b.endDate || "").trim().slice(0, 20);
+    if (b.logoUrl !== undefined) fields.logoUrl = cleanHttpsUrl(b.logoUrl);
+    if (format === "groups_knockout" && b.groups !== undefined) {
+      const g = Number(b.groups);
+      if (!Number.isInteger(g) || g < 2 || g > 6) return { error: "Groups must be between 2 and 6." };
+      fields.groups = g;
+      fields.groupNames = ["A", "B", "C", "D", "E", "F"].slice(0, g);
+    }
+    if (b.qualifyPerGroup !== undefined) {
+      const q = Number(b.qualifyPerGroup);
+      if (!Number.isInteger(q) || q < 1 || q > 4) return { error: "Teams going through must be 1 to 4." };
+      fields.qualifyPerGroup = q;
+    }
+    if (b.pointsWin !== undefined) {
+      const w = Number(b.pointsWin);
+      if (!Number.isInteger(w) || w < 1 || w > 10) return { error: "Points for a win must be 1 to 10." };
+      fields.pointsWin = w;
+    }
+    if (b.pointsDraw !== undefined) {
+      const d = Number(b.pointsDraw);
+      if (!Number.isInteger(d) || d < 0 || d > 10) return { error: "Points for a draw must be 0 to 10." };
+      fields.pointsDraw = d;
+    }
+    return { fields };
+  }
+
+  // Group / knockout labels a fixture may carry.
+  function matchStageFields(b) {
+    const out = {};
+    const stage = ["league", "group", "knockout", "extra"].includes(b.stage) ? b.stage : null;
+    if (stage) out.stage = stage;
+    if (b.group !== undefined) out.group = /^[A-F]$/.test(String(b.group || "")) ? String(b.group) : "";
+    if (b.round !== undefined) { const r = Number(b.round); out.round = Number.isInteger(r) && r > 0 && r < 20 ? r : null; }
+    if (b.roundName !== undefined) out.roundName = String(b.roundName || "").trim().slice(0, 30);
+    if (b.slot !== undefined) { const sl = Number(b.slot); out.slot = Number.isInteger(sl) && sl >= 0 && sl < 64 ? sl : null; }
+    return out;
+  }
+
+  async function ownedLeague(req, res, leagueId) {
+    if (!leagueId) { res.status(400).json({ success: false, error: "leagueId is required." }); return null; }
+    const ref = db.collection("leagues").doc(String(leagueId));
+    const snap = await ref.get();
+    if (!snap.exists) { res.status(404).json({ success: false, error: "League not found." }); return null; }
+    if (req.callerRole !== "admin" && snap.data().organizerId !== req.callerUid) {
+      res.status(403).json({ success: false, error: "You don't manage this league." }); return null;
+    }
+    return { ref, data: snap.data() };
+  }
+
+  // A linked player may sit in only one team of a league.
+  async function findPlayerInOtherTeam(leagueId, uids, exceptTeamId) {
+    if (!uids.length) return null;
+    const snap = await db.collection("leagueTeams").where("leagueId", "==", leagueId).get();
+    for (const d of snap.docs) {
+      if (d.id === exceptTeamId) continue;
+      const theirs = new Set(d.data().playerUids || []);
+      const clash = uids.find((u) => theirs.has(u));
+      if (clash) {
+        const p = (d.data().players || []).find((x) => x.uid === clash);
+        return `${p?.name || "A player"} is already in ${d.data().name || "another team"}.`;
+      }
+    }
+    return null;
+  }
+
+  async function deleteInChunks(refs) {
+    for (let i = 0; i < refs.length; i += 400) {
+      const batch = db.batch();
+      refs.slice(i, i + 400).forEach((r) => batch.delete(r));
+      await batch.commit();
+    }
+  }
+
+  // ── Edit league details or move it between stages ──────────────────────
+  app.post("/update-league", leagueHostLimiter, requireLeagueOwnerOrAdmin, async (req, res) => {
+    try {
+      const own = await ownedLeague(req, res, req.body.leagueId);
+      if (!own) return;
+      const b = req.body;
+      const up = {};
+      const text = (k, max) => { if (b[k] !== undefined) up[k] = String(b[k] || "").trim().slice(0, max); };
+      text("name", 80); text("sport", 30); text("city", 60); text("venue", 120);
+      text("description", 1000); text("startDate", 20);
+      if (up.name === "") return res.status(400).json({ success: false, error: "League name is required." });
+      if (up.city === "") return res.status(400).json({ success: false, error: "City is required." });
+
+      if (b.format !== undefined && b.format !== own.data.format) {
+        if (!LEAGUE_FORMATS.includes(b.format)) return res.status(400).json({ success: false, error: "Invalid league format." });
+        const any = await db.collection("leagueMatches").where("leagueId", "==", own.ref.id).limit(1).get();
+        if (!any.empty) return res.status(400).json({ success: false, error: "Delete the fixtures first to change the format." });
+        up.format = b.format;
+      }
+      const extra = leagueExtras(b, up.format || own.data.format);
+      if (extra.error) return res.status(400).json({ success: false, error: extra.error });
+      Object.assign(up, extra.fields);
+
+      if (b.status !== undefined) {
+        if (!["registration_open", "ongoing", "completed"].includes(b.status))
+          return res.status(400).json({ success: false, error: "Invalid status." });
+        up.status = b.status;
+      }
+      up.updatedAt = admin.firestore.FieldValue.serverTimestamp();
+      await own.ref.update(up);
+
+      // Keep the copies on fixtures in step, so cards show the new name/logo.
+      if (up.name !== undefined || up.logoUrl !== undefined || up.format !== undefined) {
+        const ms = await db.collection("leagueMatches").where("leagueId", "==", own.ref.id).get();
+        for (let i = 0; i < ms.docs.length; i += 400) {
+          const batch = db.batch();
+          ms.docs.slice(i, i + 400).forEach((d) => batch.update(d.ref, {
+            ...(up.name !== undefined ? { leagueName: up.name } : {}),
+            ...(up.logoUrl !== undefined ? { leagueLogoUrl: up.logoUrl } : {}),
+            ...(up.format !== undefined ? { format: up.format } : {}),
+          }));
+          await batch.commit();
+        }
+      }
+      res.json({ success: true });
+    } catch (e) {
+      console.error("updateleague error:", e);
+      res.status(400).json({ success: false, error: e.message });
+    }
+  });
+
+  // ── Delete a league with its teams, fixtures and scorecards ────────────
+  app.post("/delete-league", adminActionLimiter, requireLeagueOwnerOrAdmin, async (req, res) => {
+    try {
+      const own = await ownedLeague(req, res, req.body.leagueId);
+      if (!own) return;
+      const [ts, ms] = await Promise.all([
+        db.collection("leagueTeams").where("leagueId", "==", own.ref.id).get(),
+        db.collection("leagueMatches").where("leagueId", "==", own.ref.id).get(),
+      ]);
+      await deleteInChunks([
+        ...ts.docs.map((d) => d.ref),
+        ...ms.docs.map((d) => d.ref),
+        ...ms.docs.map((d) => db.collection("matchScoring").doc(d.id)),
+        own.ref,
+      ]);
+      res.json({ success: true });
+    } catch (e) {
+      console.error("deleteleague error:", e);
+      res.status(400).json({ success: false, error: e.message });
+    }
+  });
+
+  // ── Edit a team: name, captain, logo, players, group ───────────────────
+  app.post("/update-team", leagueHostLimiter, requireLeagueOwnerOrAdmin, async (req, res) => {
+    try {
+      const { teamId, name, captainName, logoUrl, players, group } = req.body;
+      if (!teamId) return res.status(400).json({ success: false, error: "teamId is required." });
+      const tRef = db.collection("leagueTeams").doc(String(teamId));
+      const tSnap = await tRef.get();
+      if (!tSnap.exists) return res.status(404).json({ success: false, error: "Team not found." });
+      const own = await ownedLeague(req, res, tSnap.data().leagueId);
+      if (!own) return;
+
+      const up = {};
+      if (name !== undefined) {
+        const n = String(name || "").trim().slice(0, 40);
+        if (!n) return res.status(400).json({ success: false, error: "Team name is required." });
+        up.name = n;
+      }
+      if (captainName !== undefined) up.captainName = String(captainName || "").trim().slice(0, 40);
+      if (logoUrl !== undefined) up.logoUrl = cleanHttpsUrl(logoUrl);
+      if (group !== undefined) up.group = /^[A-F]$/.test(String(group || "")) ? String(group) : "";
+      if (players !== undefined) {
+        const clean = (Array.isArray(players) ? players : [])
+          .filter((p) => p && String(p.name || "").trim())
+          .slice(0, 40)
+          .map((p) => ({
+            name: String(p.name).trim().slice(0, 40),
+            ...(p.uid ? { uid: String(p.uid).trim() } : {}),
+            ...(p.playonId ? { playonId: String(p.playonId).trim() } : {}),
+          }));
+        const uids = clean.filter((p) => p.uid).map((p) => p.uid);
+        if (new Set(uids).size !== uids.length) return res.status(400).json({ success: false, error: "The same player is in this team twice." });
+        const dup = await findPlayerInOtherTeam(own.ref.id, uids, tRef.id);
+        if (dup) return res.status(400).json({ success: false, error: dup });
+        up.players = clean; up.playerUids = uids; up.playerCount = clean.length;
+      }
+      up.updatedAt = admin.firestore.FieldValue.serverTimestamp();
+      await tRef.update(up);
+
+      // Fixtures keep a copy of the name and logo.
+      if (up.name !== undefined || up.logoUrl !== undefined) {
+        const [asA, asB] = await Promise.all([
+          db.collection("leagueMatches").where("teamAId", "==", tRef.id).get(),
+          db.collection("leagueMatches").where("teamBId", "==", tRef.id).get(),
+        ]);
+        const batch = db.batch();
+        asA.docs.forEach((d) => batch.update(d.ref, {
+          ...(up.name !== undefined ? { teamAName: up.name } : {}),
+          ...(up.logoUrl !== undefined ? { teamALogoUrl: up.logoUrl } : {}),
+        }));
+        asB.docs.forEach((d) => batch.update(d.ref, {
+          ...(up.name !== undefined ? { teamBName: up.name } : {}),
+          ...(up.logoUrl !== undefined ? { teamBLogoUrl: up.logoUrl } : {}),
+        }));
+        if (asA.size + asB.size) await batch.commit();
+      }
+      res.json({ success: true });
+    } catch (e) {
+      console.error("updateteam error:", e);
+      res.status(400).json({ success: false, error: e.message });
+    }
+  });
+
+  // ── Delete a team (only before it has played) ──────────────────────────
+  app.post("/delete-team", leagueHostLimiter, requireLeagueOwnerOrAdmin, async (req, res) => {
+    try {
+      const { teamId } = req.body;
+      if (!teamId) return res.status(400).json({ success: false, error: "teamId is required." });
+      const tRef = db.collection("leagueTeams").doc(String(teamId));
+      const tSnap = await tRef.get();
+      if (!tSnap.exists) return res.status(404).json({ success: false, error: "Team not found." });
+      const own = await ownedLeague(req, res, tSnap.data().leagueId);
+      if (!own) return;
+
+      const [asA, asB] = await Promise.all([
+        db.collection("leagueMatches").where("teamAId", "==", tRef.id).get(),
+        db.collection("leagueMatches").where("teamBId", "==", tRef.id).get(),
+      ]);
+      const all = [...asA.docs, ...asB.docs];
+      if (all.some((d) => ["live", "completed", "finished"].includes(d.data().status))) {
+        return res.status(400).json({ success: false, error: "This team has already played. It can't be deleted." });
+      }
+      await deleteInChunks([...all.map((d) => d.ref), tRef]);
+      await own.ref.update({ teamCount: admin.firestore.FieldValue.increment(-1) });
+      res.json({ success: true, removedMatches: all.length });
+    } catch (e) {
+      console.error("deleteteam error:", e);
+      res.status(400).json({ success: false, error: e.message });
+    }
+  });
+
+  // ── Put many teams into groups at once ─────────────────────────────────
+  app.post("/set-team-groups", leagueHostLimiter, requireLeagueOwnerOrAdmin, async (req, res) => {
+    try {
+      const own = await ownedLeague(req, res, req.body.leagueId);
+      if (!own) return;
+      const map = req.body.groups && typeof req.body.groups === "object" ? req.body.groups : {};
+      const ts = await db.collection("leagueTeams").where("leagueId", "==", own.ref.id).get();
+      const batch = db.batch();
+      let n = 0;
+      ts.docs.forEach((d) => {
+        if (map[d.id] === undefined) return;
+        const g = /^[A-F]$/.test(String(map[d.id] || "")) ? String(map[d.id]) : "";
+        batch.update(d.ref, { group: g }); n += 1;
+      });
+      if (n) await batch.commit();
+      res.json({ success: true, updated: n });
+    } catch (e) {
+      console.error("setteamgroups error:", e);
+      res.status(400).json({ success: false, error: e.message });
+    }
+  });
+
+  // ── Many fixtures in one call (round robin, a knockout round) ──────────
+  app.post("/add-matches", leagueHostLimiter, requireLeagueOwnerOrAdmin, async (req, res) => {
+    try {
+      const own = await ownedLeague(req, res, req.body.leagueId);
+      if (!own) return;
+      const list = Array.isArray(req.body.matches) ? req.body.matches : [];
+      if (!list.length) return res.status(400).json({ success: false, error: "No matches to add." });
+      if (list.length > 200) return res.status(400).json({ success: false, error: "At most 200 matches at once." });
+
+      const ts = await db.collection("leagueTeams").where("leagueId", "==", own.ref.id).get();
+      const teams = new Map(ts.docs.map((d) => [d.id, d.data()]));
+      const league = own.data;
+      const ids = [];
+      for (let i = 0; i < list.length; i += 400) {
+        const batch = db.batch();
+        for (const m of list.slice(i, i + 400)) {
+          const a = teams.get(m.teamAId), b = teams.get(m.teamBId);
+          if (!a || !b) return res.status(400).json({ success: false, error: "Every team must belong to this league." });
+          if (m.teamAId === m.teamBId) return res.status(400).json({ success: false, error: "A team cannot play itself." });
+          const ref = db.collection("leagueMatches").doc();
+          ids.push(ref.id);
+          batch.set(ref, {
+            leagueId: own.ref.id,
+            teamAId: m.teamAId, teamAName: a.name || "Team A", teamALogoUrl: a.logoUrl || null,
+            teamBId: m.teamBId, teamBName: b.name || "Team B", teamBLogoUrl: b.logoUrl || null,
+            date: m.date ? String(m.date).trim().slice(0, 20) : "",
+            startTime: m.startTime ? String(m.startTime).trim().slice(0, 20) : "",
+            endTime: "",
+            venue: m.venue ? String(m.venue).trim().slice(0, 120) : "",
+            ...matchStageFields(m),
+            leagueName: league.name || "", leagueLogoUrl: league.logoUrl || null, format: league.format || "",
+            status: "scheduled", scoreA: 0, scoreB: 0, winnerId: null,
+            organizerId: league.organizerId || null, sport: league.sport || "",
+            createdAt: admin.firestore.FieldValue.serverTimestamp(),
+          });
+        }
+        await batch.commit();
+      }
+      res.json({ success: true, matchIds: ids });
+    } catch (e) {
+      console.error("addmatches error:", e);
+      res.status(400).json({ success: false, error: e.message });
+    }
+  });
+
+  // ── Reschedule / change teams / abandon / decide a tied knockout ───────
+  app.post("/update-match", scoringLimiter, requireLeagueOwnerOrAdmin, async (req, res) => {
+    try {
+      const { matchId, date, startTime, venue, teamAId, teamBId, status, winnerId } = req.body;
+      if (!matchId) return res.status(400).json({ success: false, error: "matchId is required." });
+      const mRef = db.collection("leagueMatches").doc(String(matchId));
+      const mSnap = await mRef.get();
+      if (!mSnap.exists) return res.status(404).json({ success: false, error: "Match not found." });
+      const m = mSnap.data();
+      if (req.callerRole !== "admin" && m.organizerId !== req.callerUid) {
+        return res.status(403).json({ success: false, error: "You don't manage this match." });
+      }
+      const up = {};
+      if (date !== undefined)      up.date      = String(date || "").trim().slice(0, 20);
+      if (startTime !== undefined) up.startTime = String(startTime || "").trim().slice(0, 20);
+      if (venue !== undefined)     up.venue     = String(venue || "").trim().slice(0, 120);
+
+      if ((teamAId !== undefined || teamBId !== undefined) && m.leagueId) {
+        if (m.status !== "scheduled") return res.status(400).json({ success: false, error: "Teams can only change before the match starts." });
+        const aId = teamAId || m.teamAId, bId = teamBId || m.teamBId;
+        if (aId === bId) return res.status(400).json({ success: false, error: "A team cannot play itself." });
+        const [a, b] = await Promise.all([
+          db.collection("leagueTeams").doc(aId).get(), db.collection("leagueTeams").doc(bId).get(),
+        ]);
+        if (!a.exists || !b.exists || a.data().leagueId !== m.leagueId || b.data().leagueId !== m.leagueId)
+          return res.status(400).json({ success: false, error: "Both teams must belong to this league." });
+        Object.assign(up, {
+          teamAId: aId, teamAName: a.data().name || "Team A", teamALogoUrl: a.data().logoUrl || null,
+          teamBId: bId, teamBName: b.data().name || "Team B", teamBLogoUrl: b.data().logoUrl || null,
+        });
+      }
+
+      if (status === "abandoned") {
+        if (m.status === "completed") return res.status(400).json({ success: false, error: "A finished match can't be abandoned." });
+        Object.assign(up, { status: "abandoned", winnerId: null, liveSummary: "Match abandoned", result: "Match abandoned" });
+      } else if (status === "scheduled") {
+        if (m.status !== "abandoned") return res.status(400).json({ success: false, error: "Only an abandoned match can be put back." });
+        Object.assign(up, { status: "scheduled", liveSummary: "", result: "" });
+      }
+
+      // A tie in a knockout needs a winner (super over, toss…).
+      if (winnerId !== undefined) {
+        if (m.status !== "completed") return res.status(400).json({ success: false, error: "Finish the match first." });
+        const ok = [m.teamAId || "teamA", m.teamBId || "teamB"];
+        if (!ok.includes(winnerId)) return res.status(400).json({ success: false, error: "Winner must be one of the two teams." });
+        const wName = winnerId === ok[0] ? m.teamAName : m.teamBName;
+        Object.assign(up, { winnerId, tieBreakWinner: true, result: `${m.result || "Match tied"} · ${wName} won the tie-break` });
+      }
+
+      up.updatedAt = admin.firestore.FieldValue.serverTimestamp();
+      await mRef.update(up);
+      res.json({ success: true });
+    } catch (e) {
+      console.error("updatematch error:", e);
+      res.status(400).json({ success: false, error: e.message });
+    }
+  });
+
+  // ── Delete a fixture that hasn't been played ───────────────────────────
+  app.post("/delete-match", leagueHostLimiter, requireLeagueOwnerOrAdmin, async (req, res) => {
+    try {
+      const { matchId } = req.body;
+      if (!matchId) return res.status(400).json({ success: false, error: "matchId is required." });
+      const mRef = db.collection("leagueMatches").doc(String(matchId));
+      const mSnap = await mRef.get();
+      if (!mSnap.exists) return res.status(404).json({ success: false, error: "Match not found." });
+      const m = mSnap.data();
+      if (req.callerRole !== "admin" && m.organizerId !== req.callerUid) {
+        return res.status(403).json({ success: false, error: "You don't manage this match." });
+      }
+      if (["live", "completed", "finished"].includes(m.status) && req.body.force !== true) {
+        return res.status(400).json({ success: false, error: "This match has a score. Abandon it instead, or confirm delete." });
+      }
+      await deleteInChunks([mRef, db.collection("matchScoring").doc(mRef.id)]);
+      res.json({ success: true });
+    } catch (e) {
+      console.error("deletematch error:", e);
       res.status(400).json({ success: false, error: e.message });
     }
   });
@@ -6881,6 +7410,114 @@ app.get("/apl-refund-status/:registrationId", refundStatusLimiter, async (req, r
   }
 });
 
+  // =======================================================
+  // 💸 RETRY ONE REFUND  (owner / admin)
+  // =======================================================
+  // Body: { bookingId, dryRun? }
+  //
+  // dryRun: true moves no money and reports what Razorpay says about the
+  // payment — use it to find out WHY a refund is not going through. The same
+  // reason is also stored on the booking as refundError.
+  app.post("/retry-refund", adminActionLimiter, requireAdminOrOwner, async (req, res) => {
+    try {
+      const { bookingId, dryRun } = req.body;
+      if (!bookingId) return res.status(400).json({ success: false, error: "bookingId is required" });
+
+      const bookingRef = db.collection("bookings").doc(bookingId);
+      const snap = await bookingRef.get();
+      if (!snap.exists) return res.status(404).json({ success: false, error: "Booking not found" });
+      const booking = snap.data();
+
+      if (req.callerRole !== "admin" && booking.ownerId !== req.callerUid) {
+        return res.status(403).json({ success: false, error: "You can only retry refunds on your own turfs." });
+      }
+      if (booking.status !== "cancelled") {
+        return res.status(400).json({ success: false, error: "This booking is not cancelled, so there is nothing to refund." });
+      }
+
+      const r = await sendRefund({
+        bookingRef:   dryRun ? null : bookingRef,
+        bookingId,
+        paymentId:    booking.paymentId || null,
+        amountRupees: Number(booking.refundAmount || booking.paidAmount || booking.advanceAmount || 0),
+        reason:       `Refund retry: ${booking.cancellationReason || "cancelled by venue"}`,
+        dryRun:       !!dryRun,
+      });
+
+      return res.json({
+        success:  r.ok,
+        dryRun:   !!dryRun,
+        bookingId,
+        state:    r.state,
+        refundId: r.refundId || null,
+        amount:   r.amount ?? null,
+        error:    r.error || null,
+        detail:   r.detail || null,
+        paymentStatus: r.paymentStatus || null,
+        // What the booking said before this call — useful when a refund has
+        // been failing quietly for a while.
+        storedRefundStatus: booking.refundStatus || null,
+        storedRefundError:  booking.refundError || null,
+        storedAttempts:     Number(booking.refundAttempts || 0),
+      });
+    } catch (err) {
+      console.error("retryrefund error - server.js", errMsg(err));
+      return res.status(500).json({ success: false, error: errMsg(err) });
+    }
+  });
+
+  // =======================================================
+  // 🔁 CRON — RETRY REFUNDS THAT DIDN'T GO THROUGH
+  // =======================================================
+  // Auth: x-cron-secret. Runs on the same timer as the coin credit at the
+  // bottom of this file, so a refund that failed for want of balance goes out
+  // on its own as soon as the account has funds — nobody sends it by hand.
+  app.post("/retry-failed-refunds", async (req, res) => {
+    if (!process.env.CRON_SECRET || req.headers["x-cron-secret"] !== process.env.CRON_SECRET) {
+      return res.status(401).json({ success: false, error: "Unauthorized" });
+    }
+    try {
+      // Deliberately one field in the query: a single-field "in" needs no
+      // composite index, and status is cheap to check here.
+      const snap = await db.collection("bookings")
+        .where("refundStatus", "in", ["failed", "pending"])
+        .limit(60)
+        .get();
+
+      let sent = 0, reconciled = 0, stillFailing = 0, skipped = 0;
+      const reasons = [];
+
+      for (const d of snap.docs) {
+        const b = d.data();
+        if (b.status !== "cancelled") { skipped++; continue; }
+        if (Number(b.refundAttempts || 0) >= REFUND_MAX_ATTEMPTS) { skipped++; continue; }
+
+        const r = await sendRefund({
+          bookingRef:   d.ref,
+          bookingId:    d.id,
+          paymentId:    b.paymentId || null,
+          amountRupees: Number(b.refundAmount || b.paidAmount || b.advanceAmount || 0),
+          reason:       `Auto retry: ${b.cancellationReason || "cancelled"}`,
+        });
+
+        if (r.state === "initiated") sent++;
+        else if (r.state === "already_refunded") reconciled++;
+        else {
+          stillFailing++;
+          if (r.error && !reasons.includes(r.error)) reasons.push(r.error);
+        }
+      }
+
+      return res.json({
+        success: true, checked: snap.size, sent, reconciled, stillFailing, skipped, reasons,
+        message: `Refund retry — ${sent} sent, ${reconciled} already done, ${stillFailing} still failing, ${skipped} skipped.`,
+      });
+    } catch (err) {
+      console.error("retryfailedrefunds error - server.js", errMsg(err));
+      return res.status(500).json({ success: false, error: errMsg(err) });
+    }
+  });
+
   app.use((err, req, res, next) => {
     console.error("Global Error: - server.js:6885", err);
     res.status(500).json({ success: false, error: "Internal server error" });
@@ -6904,7 +7541,7 @@ app.get("/apl-refund-status/:registrationId", refundStatusLimiter, async (req, r
       if (coinRunBusy) return;
       coinRunBusy = true;
       try {
-        for (const path of ["/credit-completed-coins", "/credit-completed-ballmachine-coins"]) {
+        for (const path of ["/credit-completed-coins", "/credit-completed-ballmachine-coins", "/retry-failed-refunds"]) {
           const r = await fetch(`http://127.0.0.1:${PORT}${path}`, {
             method: "POST",
             headers: { "x-cron-secret": process.env.CRON_SECRET },
