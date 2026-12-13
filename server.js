@@ -3141,6 +3141,14 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
       // 3) Delete related personal data (best-effort, never blocks deletion)
       //    Player profile (Playon Pro), if one exists
       await db.collection("playerProfiles").doc(uid).delete().catch(() => {});
+      //    Free their phone number so it can be used for a new account
+      if (userSnap.exists) {
+        const digits = String(userSnap.data().phoneDigits || userSnap.data().phone || "").replace(/\D/g, "").slice(-10);
+        if (digits.length === 10) {
+          const ph = await db.collection("phoneIndex").doc(digits).get().catch(() => null);
+          if (ph && ph.exists && ph.data().uid === uid) await ph.ref.delete().catch(() => {});
+        }
+      }
   
       // 4) Delete the Firestore user document
       await userRef.delete().catch(() => {});
@@ -3406,7 +3414,8 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
     try {
       const { name, sport, format, city, venue, description, startDate, registrationDeadline,
               entryFee, maxTeams, prizePoolPercent, hostType,
-              season, endDate, groups, logoUrl, qualifyPerGroup, pointsWin, pointsDraw } = req.body;
+              season, endDate, groups, logoUrl, qualifyPerGroup, pointsWin, pointsDraw,
+              rules, prizes, organizerPhone } = req.body;
       const ht = hostType === "open" ? "open" : "managed";
 
       if (!name || !String(name).trim()) return res.status(400).json({ success: false, error: "League name is required." });
@@ -3427,7 +3436,7 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
       }
       if (isNaN(prize) || prize < 0 || prize > 100) return res.status(400).json({ success: false, error: "Prize pool % must be 0–100." });
 
-      const extra = leagueExtras({ season, endDate, groups, logoUrl, qualifyPerGroup, pointsWin, pointsDraw }, format);
+      const extra = leagueExtras({ season, endDate, groups, logoUrl, qualifyPerGroup, pointsWin, pointsDraw, rules, prizes, organizerPhone }, format);
       if (extra.error) return res.status(400).json({ success: false, error: extra.error });
 
       const ref = db.collection("leagues").doc();
@@ -3784,6 +3793,32 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
       if (!Number.isInteger(d) || d < 0 || d > 10) return { error: "Points for a draw must be 0 to 10." };
       fields.pointsDraw = d;
     }
+    // Match rules shown on the league page (all optional).
+    if (b.rules !== undefined) {
+      const r = b.rules && typeof b.rules === "object" ? b.rules : {};
+      const int = (v, lo, hi) => { const n = Number(v); return v !== "" && v != null && Number.isInteger(n) && n >= lo && n <= hi ? n : null; };
+      const str = (v, max) => String(v || "").trim().slice(0, max);
+      fields.rules = {
+        overs: int(r.overs, 1, 50),
+        ballType: str(r.ballType, 30),
+        squadSize: int(r.squadSize, 1, 30),
+        tieRule: str(r.tieRule, 60),
+        reportingTime: str(r.reportingTime, 40),
+        other: str(r.other, 600),
+      };
+    }
+    // Prize split in rupees (all optional).
+    if (b.prizes !== undefined) {
+      const p = b.prizes && typeof b.prizes === "object" ? b.prizes : {};
+      const amt = (v) => { const n = Math.round(Number(v || 0)); return Number.isFinite(n) && n > 0 && n <= 10000000 ? n : 0; };
+      fields.prizes = { winner: amt(p.winner), runnerUp: amt(p.runnerUp), mvp: amt(p.mvp) };
+    }
+    // Organiser's contact number for the Call button.
+    if (b.organizerPhone !== undefined) {
+      const ph = String(b.organizerPhone || "").replace(/[^\d+]/g, "");
+      if (ph && !/^\+?\d{10,13}$/.test(ph)) return { error: "Organiser phone must be 10 digits." };
+      fields.organizerPhone = ph;
+    }
     return { fields };
   }
 
@@ -3927,6 +3962,13 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
       if (captainName !== undefined) up.captainName = String(captainName || "").trim().slice(0, 40);
       if (logoUrl !== undefined) up.logoUrl = cleanHttpsUrl(logoUrl);
       if (group !== undefined) up.group = /^[A-F]$/.test(String(group || "")) ? String(group) : "";
+      // Penalty or bonus points on the table, with a short reason.
+      if (req.body.pointsAdjust !== undefined) {
+        const n = Math.round(Number(req.body.pointsAdjust));
+        if (!Number.isFinite(n) || n < -50 || n > 50) return res.status(400).json({ success: false, error: "Points change must be between -50 and 50." });
+        up.pointsAdjust = n;
+        up.pointsAdjustNote = String(req.body.pointsAdjustNote || "").trim().slice(0, 80);
+      }
       if (players !== undefined) {
         const clean = (Array.isArray(players) ? players : [])
           .filter((p) => p && String(p.name || "").trim())
@@ -4104,6 +4146,46 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
         Object.assign(up, { status: "scheduled", liveSummary: "", result: "" });
       }
 
+      // Quick result: a match scored on paper. Team totals only, no ball-by-ball.
+      const qr = req.body.quickResult;
+      if (qr && typeof qr === "object") {
+        if (m.status === "live") return res.status(400).json({ success: false, error: "This match is being scored live. Finish it in the scorer." });
+        if (m.status === "completed" && !m.quickResult) return res.status(400).json({ success: false, error: "This match was scored ball by ball. Edit it in the scorer." });
+        const int = (v, max) => { const n = Math.round(Number(v)); return Number.isFinite(n) && n >= 0 && n <= max ? n : null; };
+        const balls = (v) => {
+          const t = String(v ?? "").trim();
+          if (!/^\d{1,3}(\.[0-5])?$/.test(t)) return null;
+          const [o, b] = t.split(".");
+          return Number(o) * 6 + Number(b || 0);
+        };
+        const sA = int(qr.scoreA, 999), sB = int(qr.scoreB, 999);
+        const wA = int(qr.wicketsA, 10), wB = int(qr.wicketsB, 10);
+        const bA = balls(qr.oversA), bB = balls(qr.oversB);
+        if ([sA, sB, wA, wB, bA, bB].some((x) => x === null)) {
+          return res.status(400).json({ success: false, error: "Check the runs, wickets and overs (like 19.4)." });
+        }
+        const firstId = qr.battedFirst === (m.teamBId || "teamB") ? (m.teamBId || "teamB") : (m.teamAId || "teamA");
+        const aFirst = firstId === (m.teamAId || "teamA");
+        const [fS, cS, cW] = aFirst ? [sA, sB, wB] : [sB, sA, wA];
+        const fName = aFirst ? m.teamAName : m.teamBName, cName = aFirst ? m.teamBName : m.teamAName;
+        let win = null, text = "Match tied";
+        if (fS > cS) { win = firstId; text = `${fName} won by ${fS - cS} run${fS - cS === 1 ? "" : "s"}`; }
+        else if (cS > fS) {
+          win = aFirst ? (m.teamBId || "teamB") : (m.teamAId || "teamA");
+          const left = Math.max(0, 10 - cW);
+          text = `${cName} won by ${left} wicket${left === 1 ? "" : "s"}`;
+        }
+        const ov = (b) => `${Math.floor(b / 6)}.${b % 6}`;
+        Object.assign(up, {
+          status: "completed", quickResult: true,
+          scoreA: sA, scoreB: sB, wicketsA: wA, wicketsB: wB,
+          ballsA: bA, ballsB: bB, oversA: ov(bA), oversB: ov(bB),
+          battingTeam: firstId, target: fS + 1,
+          winnerId: win, tieBreakWinner: false,
+          result: text, liveSummary: text,
+        });
+      }
+
       // A tie in a knockout needs a winner (super over, toss…).
       if (winnerId !== undefined) {
         if (m.status !== "completed") return res.status(400).json({ success: false, error: "Finish the match first." });
@@ -4118,6 +4200,37 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
       res.json({ success: true });
     } catch (e) {
       console.error("updatematch error:", e);
+      res.status(400).json({ success: false, error: e.message });
+    }
+  });
+
+  // ── Move every upcoming fixture by N days (rain delay) ─────────────────
+  app.post("/shift-matches", leagueHostLimiter, requireLeagueOwnerOrAdmin, async (req, res) => {
+    try {
+      const { leagueId, fromDate } = req.body;
+      const days = Math.round(Number(req.body.days));
+      if (!Number.isFinite(days) || days === 0 || Math.abs(days) > 60) return res.status(400).json({ success: false, error: "Days must be between -60 and 60." });
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(String(fromDate || ""))) return res.status(400).json({ success: false, error: "fromDate must be YYYY-MM-DD." });
+      const own = await ownedLeague(req, res, leagueId);
+      if (!own) return;
+      const snap = await db.collection("leagueMatches").where("leagueId", "==", own.ref.id).get();
+      const move = (d) => {
+        const [y, mo, da] = d.split("-").map(Number);
+        const t = new Date(Date.UTC(y, mo - 1, da + days));
+        return t.toISOString().slice(0, 10);
+      };
+      const batch = db.batch();
+      let n = 0;
+      snap.docs.forEach((d) => {
+        const m = d.data();
+        if (m.status !== "scheduled" || !/^\d{4}-\d{2}-\d{2}$/.test(String(m.date || "")) || m.date < fromDate) return;
+        batch.update(d.ref, { date: move(m.date), updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+        n++;
+      });
+      if (n) await batch.commit();
+      res.json({ success: true, moved: n });
+    } catch (e) {
+      console.error("shiftmatches error:", e);
       res.status(400).json({ success: false, error: e.message });
     }
   });
@@ -4792,6 +4905,452 @@ How to answer:
     }
   });
  
+  // =======================================================
+  // 🪪 ONE ACCOUNT — signup makes the booking account AND the PlayOn Pro profile
+  //
+  // users/{uid}          private: phone, email, exact location, wallet, role…
+  // playerProfiles/{uid} public:  name, city, sport, photo, stats (NO phone)
+  // phoneIndex/{10 digits}      server only: which uid owns a number
+  // placeholderIndex/{10 digits} server only: placeholder profiles made for a
+  //                       number before its owner joined (no phone on them)
+  // claimRequests/{id}   server only: "these old matches are mine", waits for
+  //                       the host who added the player (or admin) to approve
+  // =======================================================
+  const accountLimiter = rateLimit({
+    windowMs: 60 * 60 * 1000, max: 20,
+    standardHeaders: true, legacyHeaders: false, handler: rateLimitHandler,
+  });
+  const phoneLookupLimiter = rateLimit({
+    windowMs: 60 * 60 * 1000, max: 200,
+    standardHeaders: true, legacyHeaders: false, handler: rateLimitHandler,
+  });
+
+  const PROFILE_SPORTS = ["Cricket", "Football", "Badminton", "Pickleball", "Swimming"];
+  const STAT_KEYS = ["matches", "wins", "losses", "draws", "runs", "wickets", "fifties", "hundreds", "goals", "assists", "points"];
+  const zeroStats = () => Object.fromEntries(STAT_KEYS.map((k) => [k, 0]));
+
+  // "+91 98765 43210", "098765 43210", "919876543210" → "9876543210" (or "" if not a valid Indian mobile)
+  function tenDigits(raw) {
+    let d = String(raw || "").replace(/\D/g, "");
+    if (d.length === 12 && d.startsWith("91")) d = d.slice(2);
+    if (d.length === 11 && d.startsWith("0")) d = d.slice(1);
+    return /^[6-9]\d{9}$/.test(d) ? d : "";
+  }
+  // Old docs kept the number as typed, so legacy lookups try every common shape.
+  function phoneShapes(d) {
+    return Array.from(new Set([
+      d, `+91${d}`, `+91 ${d}`, `91${d}`, `0${d}`,
+      `${d.slice(0, 5)} ${d.slice(5)}`, `+91 ${d.slice(0, 5)} ${d.slice(5)}`,
+    ]));
+  }
+  const ownReferralCode = (uid) => {
+    const clean = uid.replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
+    return "PLAY" + (clean.slice(0, 3) + clean.slice(-3)).slice(0, 6);
+  };
+
+  async function callerFromToken(req) {
+    const token = (req.headers["authorization"] || "").replace("Bearer ", "").trim();
+    if (!token) return null;
+    try { return await admin.auth().verifyIdToken(token); } catch { return null; }
+  }
+
+  // Unclaimed placeholder ids for a number: new index first, then old docs
+  // that still carry importedPhone (until the migration moves them).
+  async function openPlaceholderIds(d) {
+    const ids = new Set();
+    const idx = await db.collection("placeholderIndex").doc(d).get();
+    if (idx.exists) (idx.data().ids || []).forEach((id) => ids.add(id));
+    const legacy = await db.collection("playerProfiles").where("importedPhone", "in", phoneShapes(d)).limit(20).get();
+    legacy.docs.forEach((x) => ids.add(x.id));
+    const out = [];
+    for (const id of ids) {
+      const s = await db.collection("playerProfiles").doc(id).get();
+      if (s.exists && !s.data().claimedBy) out.push(s);
+    }
+    return out;
+  }
+
+  // Groups a new member's placeholders by who must approve, and files one request each.
+  async function fileClaimRequests(uid, userName, placeholders) {
+    const groups = {};
+    placeholders.forEach((s) => {
+      const p = s.data();
+      const approver = p.createdBy || "admin";
+      (groups[approver] = groups[approver] || []).push(s);
+    });
+    const made = [];
+    for (const [approver, list] of Object.entries(groups)) {
+      const ids = list.map((s) => s.id);
+      const already = await db.collection("claimRequests")
+        .where("uid", "==", uid).where("status", "==", "pending").get();
+      if (already.docs.some((r) => (r.data().placeholderIds || []).some((id) => ids.includes(id)))) continue;
+      const stats = zeroStats();
+      list.forEach((s) => { const st = s.data().stats || {}; STAT_KEYS.forEach((k) => { stats[k] += Number(st[k] || 0); }); });
+      const ref = await db.collection("claimRequests").add({
+        uid, userName,
+        placeholderIds: ids,
+        placeholderNames: list.map((s) => s.data().displayName || "Player"),
+        stats,
+        approverUid: approver === "admin" ? null : approver,
+        status: "pending",
+        createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      });
+      made.push({ id: ref.id, stats, approver: approver === "admin" ? "admin" : "host" });
+      if (approver !== "admin") {
+        sendPushToUser(approver, "Is this your player?",
+          `${userName} joined PlayOn and says the matches you added for their number are theirs. Tap to approve.`,
+          { screen: "claim-requests" });
+      }
+    }
+    return made;
+  }
+
+  // -------------------------------------------------------
+  // POST /complete-signup   (email signup AND Google signup)
+  // Body: { name, phone, location, latitude, longitude, cityId, cityName,
+  //         city, area, nearestCityId, favoriteSport }
+  // Safe to call again (e.g. Google user finishing a half-done profile).
+  // -------------------------------------------------------
+  app.post("/complete-signup", accountLimiter, async (req, res) => {
+    try {
+      const decoded = await callerFromToken(req);
+      if (!decoded) return res.status(401).json({ success: false, error: "Please sign in again." });
+      const uid = decoded.uid;
+      const b = req.body || {};
+
+      const name = String(b.name || "").trim().slice(0, 60);
+      if (!name) return res.status(400).json({ success: false, error: "Please enter your full name." });
+      const d = tenDigits(b.phone);
+      if (!d) return res.status(400).json({ success: false, error: "Enter a valid 10-digit mobile number." });
+      if (b.latitude == null || b.longitude == null) {
+        return res.status(400).json({ success: false, error: "Please tap Detect My Location to continue." });
+      }
+      const sport = PROFILE_SPORTS.includes(b.favoriteSport) ? b.favoriteSport : "";
+      const publicCity = String(b.cityName || b.city || "").trim().slice(0, 60);
+
+      const userRef  = db.collection("users").doc(uid);
+      const profRef  = db.collection("playerProfiles").doc(uid);
+      const phoneRef = db.collection("phoneIndex").doc(d);
+
+      await db.runTransaction(async (tx) => {
+        const [uSnap, pSnap, phSnap] = await Promise.all([tx.get(userRef), tx.get(profRef), tx.get(phoneRef)]);
+        if (phSnap.exists && phSnap.data().uid !== uid) {
+          const e = new Error("PHONE_TAKEN"); throw e;
+        }
+        const u = uSnap.exists ? uSnap.data() : {};
+        const oldDigits = tenDigits(u.phone);
+
+        tx.set(userRef, {
+          name,
+          phone: `+91 ${d.slice(0, 5)} ${d.slice(5)}`,
+          phoneDigits: d,
+          location: String(b.location || "").slice(0, 120),
+          latitude: Number(b.latitude), longitude: Number(b.longitude),
+          cityId: String(b.cityId || ""), cityName: String(b.cityName || ""),
+          city: String(b.city || ""), area: String(b.area || ""),
+          nearestCityId: String(b.nearestCityId || ""),
+          favoriteSport: sport,
+          favoriteVenue: sport,              // old screens still read this
+          email: String(decoded.email || u.email || "").toLowerCase(),
+          ...(decoded.picture && !u.photoURL ? { photoURL: decoded.picture } : {}),
+          authProvider: decoded.firebase?.sign_in_provider || "password",
+          profileComplete: true,
+          ...(uSnap.exists ? {} : {
+            role: "user",
+            referralCode: ownReferralCode(uid),
+            createdAt: admin.firestore.FieldValue.serverTimestamp(),
+          }),
+        }, { merge: true });
+
+        if (pSnap.exists) {
+          tx.set(profRef, {
+            displayName: name, displayNameLower: name.toLowerCase(),
+            city: publicCity,
+            ...(sport ? { sports: [sport] } : {}),
+            phone: admin.firestore.FieldValue.delete(),
+          }, { merge: true });
+        } else {
+          tx.set(profRef, {
+            displayName: name, displayNameLower: name.toLowerCase(),
+            city: publicCity,
+            sports: sport ? [sport] : [],
+            ...(decoded.picture ? { photoURL: decoded.picture } : {}),
+            stats: zeroStats(),
+            rating: 0, isProPlayer: false, isPublic: true,
+            createdAt: admin.firestore.FieldValue.serverTimestamp(),
+          });
+        }
+
+        tx.set(phoneRef, { uid, updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+        if (oldDigits && oldDigits !== d) {
+          const oldRef = db.collection("phoneIndex").doc(oldDigits);
+          tx.delete(oldRef);
+        }
+      });
+
+      // Old matches played on this number before joining → ask the host to approve.
+      let claims = [];
+      try {
+        const open = await openPlaceholderIds(d);
+        if (open.length) claims = await fileClaimRequests(uid, name, open);
+      } catch (e) { console.warn("claim lookup failed (nonfatal):", e.message); }
+
+      return res.json({ success: true, claims });
+    } catch (err) {
+      if (err.message === "PHONE_TAKEN") {
+        return res.status(409).json({ success: false, error: "This number is already registered with another account. Login with that account, or contact support at playonsport03@gmail.com." });
+      }
+      console.error("completesignup error:", err);
+      return res.status(500).json({ success: false, error: "Could not finish signup. Please try again." });
+    }
+  });
+
+  // -------------------------------------------------------
+  // POST /ensure-player-profile
+  // Older accounts made before auto-profiles: build the public
+  // Pro profile from users/{uid} (name, city, sport only).
+  // -------------------------------------------------------
+  app.post("/ensure-player-profile", accountLimiter, requireAuth, async (req, res) => {
+    try {
+      const uid = req.callerUid;
+      const profRef = db.collection("playerProfiles").doc(uid);
+      const uSnap = await db.collection("users").doc(uid).get();
+      if (!uSnap.exists) return res.status(404).json({ success: false, error: "Finish signing up first." });
+      const u = uSnap.data() || {};
+      const name = String(u.name || "Player").trim().slice(0, 40) || "Player";
+      const city = String(u.cityName || u.city || "").trim().slice(0, 40);
+      const fav = PROFILE_SPORTS.includes(u.favoriteSport) ? u.favoriteSport : "";
+
+      const created = await db.runTransaction(async (tx) => {
+        const pSnap = await tx.get(profRef);
+        if (pSnap.exists) {
+          // Old profiles kept the number in public; take it out.
+          const old = pSnap.data() || {};
+          if (old.phone !== undefined) tx.update(profRef, { phone: admin.firestore.FieldValue.delete() });
+          return false;
+        }
+        tx.set(profRef, {
+          displayName: name, displayNameLower: name.toLowerCase(),
+          city, sports: fav ? [fav] : [],
+          ...(u.photoURL || u.photo ? { photoURL: u.photoURL || u.photo } : {}),
+          stats: zeroStats(),
+          rating: 0, isProPlayer: false, isPublic: true,
+          createdAt: admin.firestore.FieldValue.serverTimestamp(),
+        });
+        return true;
+      });
+      return res.json({ success: true, created });
+    } catch (err) {
+      console.error("ensure-player-profile error:", err);
+      return res.status(500).json({ success: false, error: "Could not set up your player profile." });
+    }
+  });
+
+  // -------------------------------------------------------
+  // POST /admin/import-player   (admin only)
+  // Body: { name, sport?, city?, phone?, stats? }
+  // Public profile gets name/city/sport/stats only; the number goes
+  // to the server-only placeholderIndex so the player can claim it.
+  // -------------------------------------------------------
+  app.post("/admin/import-player", accountLimiter, requireAuth, async (req, res) => {
+    try {
+      const me = await db.collection("users").doc(req.callerUid).get();
+      if (!me.exists || me.data().role !== "admin") return res.status(403).json({ success: false, error: "Admins only." });
+      const name = String(req.body?.name || "").trim().slice(0, 40);
+      if (!name) return res.status(400).json({ success: false, error: "Enter the player's name." });
+      const sport = String(req.body?.sport || "").trim().slice(0, 30);
+      const city = String(req.body?.city || "").trim().slice(0, 40);
+      const rawPhone = String(req.body?.phone || "").trim();
+      const d = rawPhone ? tenDigits(rawPhone) : null;
+      if (rawPhone && !d) return res.status(400).json({ success: false, error: "Enter a valid 10-digit mobile number." });
+      if (d) {
+        const owner = await db.collection("phoneIndex").doc(d).get();
+        if (owner.exists) return res.status(409).json({ success: false, error: "This number already belongs to a PlayOn member. Add stats to their profile instead." });
+      }
+      const st = zeroStats();
+      const inStats = req.body?.stats || {};
+      Object.keys(st).forEach((k) => { st[k] = Math.max(0, Math.min(100000, Math.floor(Number(inStats[k]) || 0))); });
+
+      const ref = db.collection("playerProfiles").doc();
+      await ref.set({
+        displayName: name, displayNameLower: name.toLowerCase(),
+        city, sports: sport ? [sport] : [],
+        isImported: true, importedByAdmin: true, claimedBy: null, claimedAt: null,
+        stats: st,
+        rating: 0, isProPlayer: false, isPublic: true,
+        createdAt: admin.firestore.FieldValue.serverTimestamp(),
+        createdFrom: "admin-import",
+      });
+      if (d) {
+        await db.collection("placeholderIndex").doc(d).set({
+          ids: admin.firestore.FieldValue.arrayUnion(ref.id),
+          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        }, { merge: true });
+      }
+      return res.json({ success: true, id: ref.id });
+    } catch (err) {
+      console.error("admin import-player error:", err);
+      return res.status(500).json({ success: false, error: "Could not create the profile." });
+    }
+  });
+
+  // -------------------------------------------------------
+  // POST /lookup-player-by-phone   (hosts building a team)
+  // Body: { phone, name?, createIfMissing? }
+  // Returns only name, city, sport, photo. Never the number or email.
+  // -------------------------------------------------------
+  app.post("/lookup-player-by-phone", phoneLookupLimiter, requireAuth, async (req, res) => {
+    try {
+      const d = tenDigits(req.body?.phone);
+      if (!d) return res.status(400).json({ success: false, error: "Enter a valid 10-digit mobile number." });
+
+      const pick = (id, p, isPlaceholder) => ({
+        success: true, found: true, uid: id, isPlaceholder,
+        displayName: p.displayName || "Player",
+        city: p.city || "", sport: Array.isArray(p.sports) ? (p.sports[0] || "") : "",
+        photoURL: p.photoURL || "",
+      });
+
+      // 1. A member who owns this number
+      let ownerUid = null;
+      const ph = await db.collection("phoneIndex").doc(d).get();
+      if (ph.exists) ownerUid = ph.data().uid;
+      if (!ownerUid) {   // members who joined before phoneIndex existed
+        const u = await db.collection("users").where("phone", "in", phoneShapes(d)).limit(1).get();
+        if (!u.empty) ownerUid = u.docs[0].id;
+      }
+      if (ownerUid) {
+        const p = await db.collection("playerProfiles").doc(ownerUid).get();
+        if (p.exists) return res.json(pick(ownerUid, p.data(), false));
+        const u = await db.collection("users").doc(ownerUid).get();
+        return res.json(pick(ownerUid, { displayName: u.data()?.name, city: u.data()?.cityName || u.data()?.city }, false));
+      }
+
+      // 2. A placeholder made earlier for this number
+      const open = await openPlaceholderIds(d);
+      if (open.length) return res.json(pick(open[0].id, open[0].data(), true));
+
+      // 3. Nobody yet: make a placeholder if the host asked for one
+      if (!req.body?.createIfMissing) return res.json({ success: true, found: false });
+      const clean = String(req.body?.name || "").trim().slice(0, 60) || "Player";
+      const ref = db.collection("playerProfiles").doc();
+      await ref.set({
+        displayName: clean, displayNameLower: clean.toLowerCase(),
+        city: "", sports: [],
+        isImported: true, claimedBy: null, claimedAt: null,
+        stats: zeroStats(),
+        rating: 0, isProPlayer: false, isPublic: true,
+        createdAt: admin.firestore.FieldValue.serverTimestamp(),
+        createdBy: req.callerUid,
+        createdFrom: String(req.body?.from || "team"),
+      });
+      await db.collection("placeholderIndex").doc(d).set({
+        ids: admin.firestore.FieldValue.arrayUnion(ref.id),
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      }, { merge: true });
+      return res.json({ success: true, found: true, created: true, uid: ref.id, isPlaceholder: true, displayName: clean, city: "", sport: "", photoURL: "" });
+    } catch (err) {
+      console.error("lookupplayerbyphone error:", err);
+      return res.status(500).json({ success: false, error: "Could not look up this number." });
+    }
+  });
+
+  // -------------------------------------------------------
+  // GET /claim-requests  → { toApprove: [...], mine: [...] }
+  // toApprove: requests the caller must decide (admins also see admin ones)
+  // -------------------------------------------------------
+  app.get("/claim-requests", requireAuth, async (req, res) => {
+    try {
+      const uid = req.callerUid;
+      const me = await db.collection("users").doc(uid).get();
+      const isAdminUser = me.exists && me.data().role === "admin";
+      const rows = (snap) => snap.docs.map((x) => {
+        const r = x.data();
+        return { id: x.id, uid: r.uid, userName: r.userName, placeholderNames: r.placeholderNames || [],
+                 stats: r.stats || {}, status: r.status, createdAt: r.createdAt?.toMillis?.() || null };
+      });
+      const forMe = await db.collection("claimRequests").where("approverUid", "==", uid).where("status", "==", "pending").get();
+      let toApprove = rows(forMe);
+      if (isAdminUser) {
+        // Admin gets admin imports, plus any host request left waiting over 7 days.
+        const weekAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
+        const pending = await db.collection("claimRequests").where("status", "==", "pending").limit(200).get();
+        const adminOnes = pending.docs.filter((x) => {
+          const r = x.data();
+          return !r.approverUid || (r.approverUid !== uid && (r.createdAt?.toMillis?.() || 0) < weekAgo);
+        });
+        toApprove = toApprove.concat(rows({ docs: adminOnes }));
+      }
+      const mine = await db.collection("claimRequests").where("uid", "==", uid).limit(20).get();
+      return res.json({ success: true, toApprove, mine: rows(mine) });
+    } catch (err) {
+      console.error("claimrequests error:", err);
+      return res.status(500).json({ success: false, error: "Could not load requests." });
+    }
+  });
+
+  // -------------------------------------------------------
+  // POST /claim-requests/:id/decide   Body: { approve: true|false }
+  // Approve: placeholder stats move onto the member's profile, once.
+  // -------------------------------------------------------
+  app.post("/claim-requests/:id/decide", requireAuth, async (req, res) => {
+    try {
+      const uid = req.callerUid;
+      const reqRef = db.collection("claimRequests").doc(String(req.params.id));
+      const me = await db.collection("users").doc(uid).get();
+      const isAdminUser = me.exists && me.data().role === "admin";
+      const approve = req.body?.approve === true;
+
+      const result = await db.runTransaction(async (tx) => {
+        const rSnap = await tx.get(reqRef);
+        if (!rSnap.exists) return { code: 404, error: "Request not found." };
+        const r = rSnap.data();
+        if (r.status !== "pending") return { code: 400, error: "This request was already decided." };
+        if (!(isAdminUser || (r.approverUid && r.approverUid === uid))) return { code: 403, error: "Only the host who added this player can decide." };
+
+        if (!approve) {
+          tx.update(reqRef, { status: "rejected", decidedBy: uid, decidedAt: admin.firestore.FieldValue.serverTimestamp() });
+          return { ok: true, status: "rejected", member: r.uid };
+        }
+
+        const profRef = db.collection("playerProfiles").doc(r.uid);
+        const phRefs = (r.placeholderIds || []).map((id) => db.collection("playerProfiles").doc(id));
+        const phSnaps = await Promise.all(phRefs.map((x) => tx.get(x)));
+        const add = zeroStats();
+        const taken = [];
+        phSnaps.forEach((s) => {
+          if (!s.exists || s.data().claimedBy) return;
+          const st = s.data().stats || {};
+          STAT_KEYS.forEach((k) => { add[k] += Number(st[k] || 0); });
+          taken.push(s.ref);
+        });
+        taken.forEach((ref) => tx.update(ref, {
+          claimedBy: r.uid, claimedAt: admin.firestore.FieldValue.serverTimestamp(),
+          mergedInto: r.uid, isPublic: false,
+        }));
+        const inc = {};
+        STAT_KEYS.forEach((k) => { if (add[k]) inc[`stats.${k}`] = admin.firestore.FieldValue.increment(add[k]); });
+        if (taken.length) {
+          tx.update(profRef, { ...inc, mergedProfileIds: admin.firestore.FieldValue.arrayUnion(...taken.map((x) => x.id)) });
+        }
+        tx.update(reqRef, { status: "approved", decidedBy: uid, decidedAt: admin.firestore.FieldValue.serverTimestamp(), mergedCount: taken.length });
+        return { ok: true, status: "approved", member: r.uid };
+      });
+
+      if (!result.ok) return res.status(result.code).json({ success: false, error: result.error });
+      sendPushToUser(result.member,
+        result.status === "approved" ? "Your old matches are added!" : "Match request not approved",
+        result.status === "approved"
+          ? "The host confirmed it's you. Your earlier stats are now on your PlayOn profile."
+          : "The host could not confirm these matches were yours. Contact them or PlayOn support.",
+        { screen: "profile" });
+      return res.json({ success: true, status: result.status });
+    } catch (err) {
+      console.error("decideclaim error:", err);
+      return res.status(500).json({ success: false, error: "Could not save your decision." });
+    }
+  });
+
   // =======================================================
   // 🤝 APPLY REFERRAL CODE — called right after signup
   // POST /apply-referral-code
