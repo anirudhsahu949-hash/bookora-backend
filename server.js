@@ -5110,9 +5110,10 @@ How to answer:
       if (!d) return res.status(400).json({ success: false, error: "Enter a valid 10-digit mobile number." });
 
       // Number already belongs to another account → no SMS (saves credit).
+      // Skipped for purpose "login": phone login is how that owner gets in.
       const caller = await callerFromToken(req);
-      const owner = await db.collection("phoneIndex").doc(d).get();
-      if (owner.exists && owner.data().uid !== caller?.uid) {
+      const owner = req.body?.purpose === "login" ? null : await db.collection("phoneIndex").doc(d).get();
+      if (owner && owner.exists && owner.data().uid !== caller?.uid) {
         return res.status(409).json({ success: false, error: "This number is already registered with another account. Login with that account, or contact support at playonsport03@gmail.com." });
       }
 
@@ -5199,6 +5200,89 @@ How to answer:
     }
   });
 
+  // -------------------------------------------------------
+  // POST /phone-login   Body: { phone, otpToken }
+  // After /otp/verify. Finds the account that owns this number (new
+  // phoneIndex first, then the number saved on old accounts at signup)
+  // and returns a Firebase custom token for it. No account yet → makes
+  // an empty login for this number; the app then finishes signup.
+  // Returns { customToken, isNew }.
+  // -------------------------------------------------------
+  app.post("/phone-login", accountLimiter, async (req, res) => {
+    try {
+      const d = tenDigits(req.body?.phone);
+      if (!d) return res.status(400).json({ success: false, error: "Enter a valid 10-digit mobile number." });
+      if (!checkOtpToken(req.body?.otpToken, d)) {
+        return res.status(403).json({ success: false, code: "OTP_REQUIRED", error: "Please verify your number with the OTP again." });
+      }
+      const phoneRef = db.collection("phoneIndex").doc(d);
+
+      // 1. Who owns this number?
+      let uid = null;
+      const ph = await phoneRef.get();
+      if (ph.exists) uid = ph.data().uid || null;
+      if (!uid) {
+        // Old accounts: the number typed at signup, in any shape.
+        let found = await db.collection("users").where("phoneDigits", "==", d).limit(2).get();
+        if (found.empty) found = await db.collection("users").where("phone", "in", phoneShapes(d)).limit(2).get();
+        if (found.size > 1) {
+          return res.status(409).json({ success: false, error: "More than one account uses this number. Please login with email or Google, or contact support at playonsport03@gmail.com." });
+        }
+        if (!found.empty) uid = found.docs[0].id;
+      }
+
+      // The login behind it must still exist and be active.
+      if (uid) {
+        try {
+          const au = await admin.auth().getUser(uid);
+          if (au.disabled) return res.status(403).json({ success: false, error: "This account has been disabled. Please contact support." });
+        } catch (e) {
+          if (e.code === "auth/user-not-found") { await phoneRef.delete().catch(() => {}); uid = null; }
+          else throw e;
+        }
+      }
+
+      let isNew = false;
+      if (uid) {
+        const uSnap = await db.collection("users").doc(uid).get();
+        const u = uSnap.exists ? uSnap.data() : null;
+        if (u && u.role === "admin") {
+          return res.status(403).json({ success: false, error: "Admin accounts login with email and password." });
+        }
+        if (u && (u.status === "blocked" || u.status === "inactive")) {
+          return res.status(403).json({ success: false, error: "This account has been disabled. Please contact support." });
+        }
+        await phoneRef.set({ uid, verified: true, updatedAt: admin.firestore.FieldValue.serverTimestamp() }, { merge: true });
+        if (u) {
+          await db.collection("users").doc(uid).set({
+            phoneDigits: d, phoneVerified: true,
+            ...(u.phoneVerified ? {} : { phoneVerifiedAt: admin.firestore.FieldValue.serverTimestamp() }),
+          }, { merge: true });
+        }
+        isNew = !u || (u.role === "user" && !u.phone);
+      } else {
+        // 2. Brand-new number: make a login for it (the account itself is
+        //    made by /complete-signup once they add name + city).
+        let au;
+        try {
+          au = await admin.auth().createUser({ phoneNumber: `+91${d}` });
+        } catch (e) {
+          if (e.code === "auth/phone-number-already-exists") au = await admin.auth().getUserByPhoneNumber(`+91${d}`);
+          else throw e;
+        }
+        uid = au.uid;
+        await phoneRef.set({ uid, verified: true, updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+        isNew = true;
+      }
+
+      const customToken = await admin.auth().createCustomToken(uid);
+      return res.json({ success: true, customToken, isNew });
+    } catch (err) {
+      console.error("phone-login error:", err);
+      return res.status(500).json({ success: false, error: "Could not log you in. Please try again." });
+    }
+  });
+
   // Verified number → its unclaimed placeholder profiles join the member
   // right away (no host approval). Returns how many were merged + stats added.
   async function autoMergePlaceholders(uid, placeholders) {
@@ -5255,7 +5339,10 @@ How to answer:
       // 📲 The number must be OTP-verified (or already verified on this account).
       const before = await userRef.get();
       const bu = before.exists ? before.data() : {};
-      const alreadyVerified = bu.phoneVerified === true && bu.phoneDigits === d;
+      // Phone login already verified this number for this login.
+      const idx = await db.collection("phoneIndex").doc(d).get();
+      const alreadyVerified = (bu.phoneVerified === true && bu.phoneDigits === d)
+        || (idx.exists && idx.data().uid === uid && idx.data().verified === true);
       if (!alreadyVerified && !checkOtpToken(b.otpToken, d)) {
         return res.status(403).json({ success: false, code: "OTP_REQUIRED", error: "Please verify your phone number with the OTP first." });
       }
@@ -5286,7 +5373,7 @@ How to answer:
           favoriteVenue: sport,              // old screens still read this
           email: String(decoded.email || u.email || "").toLowerCase(),
           ...(decoded.picture && !u.photoURL ? { photoURL: decoded.picture } : {}),
-          authProvider: decoded.firebase?.sign_in_provider || "password",
+          authProvider: decoded.firebase?.sign_in_provider === "custom" ? "phone" : (decoded.firebase?.sign_in_provider || "password"),
           profileComplete: true,
           ...(uSnap.exists ? {} : {
             role: "user",
@@ -5314,7 +5401,7 @@ How to answer:
           });
         }
 
-        tx.set(phoneRef, { uid, updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+        tx.set(phoneRef, { uid, verified: true, updatedAt: admin.firestore.FieldValue.serverTimestamp() });
         if (oldDigits && oldDigits !== d) {
           const oldRef = db.collection("phoneIndex").doc(oldDigits);
           tx.delete(oldRef);
