@@ -5005,6 +5005,228 @@ How to answer:
     return made;
   }
 
+  // =======================================================
+  // 📲 PHONE OTP (StartMessaging)
+  //
+  // POST /otp/send    { phone }         → SMS with a 6-digit code
+  // POST /otp/verify  { phone, code }   → { otpToken } (30 min pass)
+  // /complete-signup needs that otpToken, so nobody can sign up with
+  // (and take the stats of) a number they don't own.
+  //
+  // otpCodes/{10 digits}  server only: code HASH (never the code), expiry,
+  //                       wrong tries, recent send times
+  // otpDaily/{YYYY-MM-DD} server only: SMS count for the daily cap
+  //
+  // Render env vars:
+  //   STARTMESSAGING_API_KEY  (sm_live_...)  REQUIRED
+  //   OTP_SECRET              long random text  REQUIRED
+  //   OTP_DAILY_CAP           optional, default 300 SMS a day
+  // =======================================================
+  const OTP_API_KEY   = process.env.STARTMESSAGING_API_KEY || "";
+  const OTP_SECRET    = process.env.OTP_SECRET || "";
+  const OTP_DAILY_CAP = Number(process.env.OTP_DAILY_CAP || 300);
+  const OTP_TTL_MS        = 5 * 60 * 1000;   // code works for 5 minutes
+  const OTP_RESEND_MS     = 30 * 1000;       // wait 30s before resend
+  const OTP_WINDOW_MS     = 10 * 60 * 1000;  // max 3 SMS per number in 10 min
+  const OTP_MAX_IN_WINDOW = 3;
+  const OTP_MAX_TRIES     = 5;               // wrong codes before it locks
+  const OTP_TOKEN_MS      = 30 * 60 * 1000;  // verified pass lasts 30 min
+
+  // Per phone/IP: 10 SMS an hour, 30 code checks per 10 min.
+  const otpSendLimiter = rateLimit({
+    windowMs: 60 * 60 * 1000, max: 10,
+    standardHeaders: true, legacyHeaders: false, handler: rateLimitHandler,
+  });
+  const otpVerifyLimiter = rateLimit({
+    windowMs: 10 * 60 * 1000, max: 30,
+    standardHeaders: true, legacyHeaders: false, handler: rateLimitHandler,
+  });
+
+  const otpHash = (d, code) =>
+    crypto.createHmac("sha256", OTP_SECRET).update(`${d}:${code}`).digest("hex");
+
+  const safeEqual = (a, b) => {
+    const x = Buffer.from(String(a)); const y = Buffer.from(String(b));
+    return x.length === y.length && crypto.timingSafeEqual(x, y);
+  };
+
+  // Signed pass "this number was verified": base64(payload).signature
+  function makeOtpToken(d) {
+    const body = Buffer.from(JSON.stringify({ d, exp: Date.now() + OTP_TOKEN_MS })).toString("base64url");
+    const sig = crypto.createHmac("sha256", OTP_SECRET).update(`otp-token:${body}`).digest("base64url");
+    return `${body}.${sig}`;
+  }
+  // Returns true if the pass is genuine, not expired, and for this number.
+  function checkOtpToken(token, d) {
+    if (!OTP_SECRET || !token || typeof token !== "string") return false;
+    const [body, sig] = token.split(".");
+    if (!body || !sig) return false;
+    const good = crypto.createHmac("sha256", OTP_SECRET).update(`otp-token:${body}`).digest("base64url");
+    if (!safeEqual(sig, good)) return false;
+    try {
+      const p = JSON.parse(Buffer.from(body, "base64url").toString("utf8"));
+      return p.d === d && Number(p.exp) > Date.now();
+    } catch { return false; }
+  }
+
+  async function sendOtpSms(d, code) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 10000);
+    try {
+      const r = await fetch("https://api.startmessaging.com/otp/send", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-API-Key": OTP_API_KEY },
+        body: JSON.stringify({
+          phoneNumber: `+91${d}`,
+          variables: { otp: code },
+          idempotencyKey: crypto.randomUUID(),
+        }),
+        signal: ctrl.signal,
+      });
+      const out = await r.json().catch(() => ({}));
+      if (!r.ok || out?.success === false) {
+        console.error("StartMessaging send failed:", r.status, JSON.stringify(out).slice(0, 300));
+        return false;
+      }
+      return true;
+    } catch (e) {
+      console.error("StartMessaging send error:", e.message);
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // Indian date, so the daily cap resets at midnight IST.
+  const istDay = () => new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
+
+  app.post("/otp/send", otpSendLimiter, async (req, res) => {
+    try {
+      if (!OTP_API_KEY || !OTP_SECRET) {
+        console.error("OTP not set up: add STARTMESSAGING_API_KEY and OTP_SECRET on Render.");
+        return res.status(503).json({ success: false, error: "OTP service is not available right now. Please try again later." });
+      }
+      const d = tenDigits(req.body?.phone);
+      if (!d) return res.status(400).json({ success: false, error: "Enter a valid 10-digit mobile number." });
+
+      // Number already belongs to another account → no SMS (saves credit).
+      const caller = await callerFromToken(req);
+      const owner = await db.collection("phoneIndex").doc(d).get();
+      if (owner.exists && owner.data().uid !== caller?.uid) {
+        return res.status(409).json({ success: false, error: "This number is already registered with another account. Login with that account, or contact support at playonsport03@gmail.com." });
+      }
+
+      const code = String(crypto.randomInt(0, 1000000)).padStart(6, "0");
+      const now = Date.now();
+      const codeRef = db.collection("otpCodes").doc(d);
+      const dayRef = db.collection("otpDaily").doc(istDay());
+
+      const gate = await db.runTransaction(async (tx) => {
+        const [cSnap, daySnap] = await Promise.all([tx.get(codeRef), tx.get(dayRef)]);
+        const c = cSnap.exists ? cSnap.data() : {};
+        const recent = (c.sentAt || []).filter((t) => now - t < OTP_WINDOW_MS);
+        const last = recent.length ? Math.max(...recent) : 0;
+        if (last && now - last < OTP_RESEND_MS) {
+          return { code: 429, error: `Please wait ${Math.ceil((OTP_RESEND_MS - (now - last)) / 1000)} seconds before asking for a new code.` };
+        }
+        if (recent.length >= OTP_MAX_IN_WINDOW) {
+          return { code: 429, error: "Too many codes sent to this number. Please try again in 10 minutes." };
+        }
+        const sentToday = daySnap.exists ? Number(daySnap.data().count || 0) : 0;
+        if (sentToday >= OTP_DAILY_CAP) return { code: 503, error: "OTP limit reached for today. Please try again tomorrow." };
+
+        tx.set(codeRef, {
+          hash: otpHash(d, code),
+          expiresAt: now + OTP_TTL_MS,
+          tries: 0,
+          sentAt: [...recent, now],
+          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        });
+        tx.set(dayRef, { count: admin.firestore.FieldValue.increment(1) }, { merge: true });
+        return { ok: true };
+      });
+      if (!gate.ok) return res.status(gate.code).json({ success: false, error: gate.error });
+
+      const sent = await sendOtpSms(d, code);
+      if (!sent) {
+        await codeRef.update({ hash: admin.firestore.FieldValue.delete() }).catch(() => {});
+        return res.status(502).json({ success: false, error: "Could not send the OTP. Please try again." });
+      }
+      return res.json({ success: true, resendAfter: OTP_RESEND_MS / 1000, expiresIn: OTP_TTL_MS / 1000 });
+    } catch (err) {
+      console.error("otp send error:", err);
+      return res.status(500).json({ success: false, error: "Could not send the OTP. Please try again." });
+    }
+  });
+
+  app.post("/otp/verify", otpVerifyLimiter, async (req, res) => {
+    try {
+      if (!OTP_SECRET) return res.status(503).json({ success: false, error: "OTP service is not available right now." });
+      const d = tenDigits(req.body?.phone);
+      const code = String(req.body?.code || "").replace(/\D/g, "");
+      if (!d) return res.status(400).json({ success: false, error: "Enter a valid 10-digit mobile number." });
+      if (code.length !== 6) return res.status(400).json({ success: false, error: "Enter the 6-digit code." });
+
+      const codeRef = db.collection("otpCodes").doc(d);
+      const result = await db.runTransaction(async (tx) => {
+        const snap = await tx.get(codeRef);
+        const c = snap.exists ? snap.data() : null;
+        if (!c || !c.hash) return { code: 400, error: "Please ask for a new code." };
+        if (Date.now() > Number(c.expiresAt || 0)) {
+          tx.update(codeRef, { hash: admin.firestore.FieldValue.delete() });
+          return { code: 400, error: "This code has expired. Tap Resend for a new one." };
+        }
+        if (Number(c.tries || 0) >= OTP_MAX_TRIES) {
+          tx.update(codeRef, { hash: admin.firestore.FieldValue.delete() });
+          return { code: 429, error: "Too many wrong tries. Tap Resend for a new code." };
+        }
+        if (!safeEqual(c.hash, otpHash(d, code))) {
+          const left = OTP_MAX_TRIES - Number(c.tries || 0) - 1;
+          tx.update(codeRef, left > 0
+            ? { tries: admin.firestore.FieldValue.increment(1) }
+            : { tries: admin.firestore.FieldValue.increment(1), hash: admin.firestore.FieldValue.delete() });
+          return { code: 400, error: left > 0 ? `Wrong code. ${left} ${left === 1 ? "try" : "tries"} left.` : "Too many wrong tries. Tap Resend for a new code." };
+        }
+        // Right code: use it up so it can't be used twice.
+        tx.update(codeRef, { hash: admin.firestore.FieldValue.delete(), tries: 0, verifiedAt: Date.now() });
+        return { ok: true };
+      });
+      if (!result.ok) return res.status(result.code).json({ success: false, error: result.error });
+      return res.json({ success: true, otpToken: makeOtpToken(d) });
+    } catch (err) {
+      console.error("otp verify error:", err);
+      return res.status(500).json({ success: false, error: "Could not check the code. Please try again." });
+    }
+  });
+
+  // Verified number → its unclaimed placeholder profiles join the member
+  // right away (no host approval). Returns how many were merged + stats added.
+  async function autoMergePlaceholders(uid, placeholders) {
+    const profRef = db.collection("playerProfiles").doc(uid);
+    const ids = placeholders.map((s) => s.id);
+    return db.runTransaction(async (tx) => {
+      const snaps = await Promise.all(ids.map((id) => tx.get(db.collection("playerProfiles").doc(id))));
+      const add = zeroStats();
+      const taken = [];
+      snaps.forEach((s) => {
+        if (!s.exists || s.data().claimedBy) return;
+        const st = s.data().stats || {};
+        STAT_KEYS.forEach((k) => { add[k] += Number(st[k] || 0); });
+        taken.push(s.ref);
+      });
+      taken.forEach((ref) => tx.update(ref, {
+        claimedBy: uid, claimedAt: admin.firestore.FieldValue.serverTimestamp(),
+        mergedInto: uid, isPublic: false, claimedVia: "otp",
+      }));
+      const inc = {};
+      STAT_KEYS.forEach((k) => { if (add[k]) inc[`stats.${k}`] = admin.firestore.FieldValue.increment(add[k]); });
+      if (taken.length) {
+        tx.update(profRef, { ...inc, mergedProfileIds: admin.firestore.FieldValue.arrayUnion(...taken.map((x) => x.id)) });
+      }
+      return { merged: taken.length, stats: add, mergedIds: taken.map((x) => x.id) };
+    });
+  }
+
   // -------------------------------------------------------
   // POST /complete-signup   (email signup AND Google signup)
   // Body: { name, phone, location, latitude, longitude, cityId, cityName,
@@ -5029,6 +5251,15 @@ How to answer:
       const publicCity = String(b.cityName || b.city || "").trim().slice(0, 60);
 
       const userRef  = db.collection("users").doc(uid);
+
+      // 📲 The number must be OTP-verified (or already verified on this account).
+      const before = await userRef.get();
+      const bu = before.exists ? before.data() : {};
+      const alreadyVerified = bu.phoneVerified === true && bu.phoneDigits === d;
+      if (!alreadyVerified && !checkOtpToken(b.otpToken, d)) {
+        return res.status(403).json({ success: false, code: "OTP_REQUIRED", error: "Please verify your phone number with the OTP first." });
+      }
+
       const profRef  = db.collection("playerProfiles").doc(uid);
       const phoneRef = db.collection("phoneIndex").doc(d);
 
@@ -5044,6 +5275,8 @@ How to answer:
           name,
           phone: `+91 ${d.slice(0, 5)} ${d.slice(5)}`,
           phoneDigits: d,
+          phoneVerified: true,
+          ...(alreadyVerified ? {} : { phoneVerifiedAt: admin.firestore.FieldValue.serverTimestamp() }),
           location: String(b.location || "").slice(0, 120),
           latitude: Number(b.latitude), longitude: Number(b.longitude),
           cityId: String(b.cityId || ""), cityName: String(b.cityName || ""),
@@ -5088,14 +5321,33 @@ How to answer:
         }
       });
 
-      // Old matches played on this number before joining → ask the host to approve.
-      let claims = [];
+      // Old matches played on this number before joining → the number is
+      // OTP-verified, so they join this profile right away (no host approval).
+      let linked = null;
       try {
         const open = await openPlaceholderIds(d);
-        if (open.length) claims = await fileClaimRequests(uid, name, open);
-      } catch (e) { console.warn("claim lookup failed (nonfatal):", e.message); }
+        if (open.length) {
+          linked = await autoMergePlaceholders(uid, open);
+          if (linked.merged) {
+            // Old "waiting for host" requests for these profiles are now done.
+            const pend = await db.collection("claimRequests")
+              .where("uid", "==", uid).where("status", "==", "pending").get();
+            const batch = db.batch();
+            pend.docs.forEach((r) => {
+              if ((r.data().placeholderIds || []).some((id) => linked.mergedIds.includes(id))) {
+                batch.update(r.ref, { status: "approved", decidedBy: "otp", decidedAt: admin.firestore.FieldValue.serverTimestamp(), mergedCount: 0 });
+              }
+            });
+            await batch.commit();
+          }
+        }
+      } catch (e) { console.warn("placeholder link failed (nonfatal):", e.message); }
 
-      return res.json({ success: true, claims });
+      return res.json({
+        success: true,
+        linked: linked && linked.merged ? { count: linked.merged, stats: linked.stats } : null,
+        claims: [],   // old app builds read this; host approval is no longer needed
+      });
     } catch (err) {
       if (err.message === "PHONE_TAKEN") {
         return res.status(409).json({ success: false, error: "This number is already registered with another account. Login with that account, or contact support at playonsport03@gmail.com." });
