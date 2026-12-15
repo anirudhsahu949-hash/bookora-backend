@@ -2955,6 +2955,60 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
   });
 
   // =======================================================
+  // 📱 STAFF PHONE (owner / operator / league owner)
+  // Their number must be unique, and goes in phoneIndex so phone OTP
+  // login always opens the right account.
+  // Returns { d } (10 digits, "" when optional and empty) or { error }.
+  // =======================================================
+  async function checkStaffPhone(raw, required, exceptUid = null) {
+    const typed = String(raw || "").trim();
+    if (!typed) return required ? { error: "Phone number is required." } : { d: "" };
+    const d = tenDigits(typed);
+    if (!d) return { error: "Enter a valid 10-digit mobile number." };
+    const taken = "This number is already used by another PlayOn account. Use a different number.";
+    const ph = await db.collection("phoneIndex").doc(d).get();
+    if (ph.exists && ph.data().uid !== exceptUid) return { error: taken };
+    let other = await db.collection("users").where("phoneDigits", "==", d).limit(2).get();
+    if (other.docs.some((x) => x.id !== exceptUid)) return { error: taken };
+    other = await db.collection("users").where("phone", "in", phoneShapes(d)).limit(3).get();
+    if (other.docs.some((x) => x.id !== exceptUid)) return { error: taken };
+    return { d };
+  }
+  const prettyPhone = (d) => `+91 ${d.slice(0, 5)} ${d.slice(5)}`;
+  async function saveStaffPhoneIndex(uid, d) {
+    if (!d) return;
+    await db.collection("phoneIndex").doc(d).set({ uid, verified: false, updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+  }
+
+  // POST /admin/staff-phone   Body: { uid, phone }   (admin only)
+  // Changing a staff member's number from the admin panel.
+  app.post("/admin/staff-phone", adminActionLimiter, requireAdminOrOwner, async (req, res) => {
+    try {
+      if (req.callerRole !== "admin") return res.status(403).json({ success: false, error: "Admins only." });
+      const uid = String(req.body?.uid || "");
+      const uSnap = uid ? await db.collection("users").doc(uid).get() : null;
+      if (!uSnap || !uSnap.exists) return res.status(404).json({ success: false, error: "Account not found." });
+      const u = uSnap.data();
+      const chk = await checkStaffPhone(req.body?.phone, u.role === "owner", uid);
+      if (chk.error) return res.status(409).json({ success: false, error: chk.error });
+      const oldD = tenDigits(u.phoneDigits || u.phone);
+      await db.collection("users").doc(uid).set({
+        phone: chk.d ? prettyPhone(chk.d) : "", phoneDigits: chk.d || admin.firestore.FieldValue.delete(),
+        phoneVerified: false,
+      }, { merge: true });
+      if (oldD && oldD !== chk.d) {
+        const old = await db.collection("phoneIndex").doc(oldD).get();
+        if (old.exists && old.data().uid === uid) await old.ref.delete();
+      }
+      await saveStaffPhoneIndex(uid, chk.d);
+      return res.json({ success: true, phone: chk.d ? prettyPhone(chk.d) : "" });
+    } catch (e) {
+      console.error("staff-phone error:", e);
+      return res.status(500).json({ success: false, error: "Could not update the number." });
+    }
+  });
+
+  // =======================================================
   // 👤 CREATE OWNER
   // =======================================================
   app.post("/create-owner", adminActionLimiter, requireAdminOrOwner, async (req, res) => {
@@ -2973,9 +3027,13 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
         return res.status(400).json({ success: false, error: "Account holder name is required." });
       }
 
+      const chk = await checkStaffPhone(phone, true);
+      if (chk.error) return res.status(409).json({ success: false, error: chk.error });
+
       const userRecord = await admin.auth().createUser({ email, password, displayName: name });
+      await saveStaffPhoneIndex(userRecord.uid, chk.d);
       await db.collection("users").doc(userRecord.uid).set({
-        name, email, phone, businessName,
+        name, email, phone: prettyPhone(chk.d), phoneDigits: chk.d, businessName,
         location: location || "", description: description || "",
         role: "owner", status: "active",
         banking: {
@@ -3001,9 +3059,12 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
   app.post("/create-operator", adminActionLimiter, requireAdminOrOwner, async (req, res) => {
     try {
       const { name, email, phone, password, ownerId, turfId, turfName } = req.body;
+      const chk = await checkStaffPhone(phone, false);
+      if (chk.error) return res.status(409).json({ success: false, error: chk.error });
       const userRecord = await admin.auth().createUser({ email, password, displayName: name });
+      await saveStaffPhoneIndex(userRecord.uid, chk.d);
       await db.collection("users").doc(userRecord.uid).set({
-        name, email, phone: phone || "", role: "turf-operator",
+        name, email, phone: chk.d ? prettyPhone(chk.d) : "", ...(chk.d ? { phoneDigits: chk.d } : {}), role: "turf-operator",
         ownerId: ownerId || null, turfId: turfId || null, turfName: turfName || "",
         status: "active", createdAt: admin.firestore.FieldValue.serverTimestamp(),
       });
@@ -3044,13 +3105,18 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
         };
       }
 
+      const chk = await checkStaffPhone(phone, false);
+      if (chk.error) return res.status(409).json({ success: false, error: chk.error });
+
       const userRecord = await admin.auth().createUser({
         email: String(email).trim(), password, displayName: name,
       });
+      await saveStaffPhoneIndex(userRecord.uid, chk.d);
       await db.collection("users").doc(userRecord.uid).set({
         name:             String(name).trim(),
         email:            String(email).trim(),
-        phone:            phone ? String(phone).trim() : "",
+        phone:            chk.d ? prettyPhone(chk.d) : "",
+        ...(chk.d ? { phoneDigits: chk.d } : {}),
         organizationName: organizationName ? String(organizationName).trim() : "",
         city:             String(city).trim(),
         description:      description ? String(description).trim() : "",
@@ -3091,6 +3157,14 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
           batch.update(d.ref, { ownerId: null, turfId: null, turfName: "", status: "inactive" })
         );
         await batch.commit();
+      }
+
+      // Free the owner's number
+      const ownerSnap = await db.collection("users").doc(uid).get();
+      const ownD = ownerSnap.exists ? tenDigits(ownerSnap.data().phoneDigits || ownerSnap.data().phone) : "";
+      if (ownD) {
+        const ph = await db.collection("phoneIndex").doc(ownD).get();
+        if (ph.exists && ph.data().uid === uid) await ph.ref.delete();
       }
 
       await admin.auth().deleteUser(uid);
