@@ -136,6 +136,11 @@ const offerLimiter = rateLimit({
   app.use(express.json({ verify: (req, res, buf) => { req.rawBody = buf.toString(); } }));
   app.use(cors());
 
+  // Verify handlers are also kept here so the payment safety net (webhook +
+  // reconcile, see "PAYMENT SAFETY NET") can finish an order the app never did.
+  const VERIFY_HANDLERS = {};
+  function keepVerifyHandler(type, fn) { VERIFY_HANDLERS[type] = fn; return fn; }
+
   // =======================================================
   // 🔐 Razorpay
   // =======================================================
@@ -1488,7 +1493,7 @@ const offerLimiter = rateLimit({
   // =======================================================
   // ✅ VERIFY PAYMENT
   // =======================================================
-  app.post("/verify-payment", verifyLimiter, async (req, res) => {
+  app.post("/verify-payment", verifyLimiter, keepVerifyHandler("turf", async (req, res) => {
     let order_id = null;
     let payment_id_outer = null;
 
@@ -1996,7 +2001,7 @@ const offerLimiter = rateLimit({
 
       return res.status(500).json({ success: false, error: err.message || "Verification failed" });
     }
-  });
+  }));
 
   // =======================================================
   // ✅ CANCEL BOOKING
@@ -3390,7 +3395,7 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
   // =======================================================
   // 🏋️ VERIFY GYM PAYMENT
   // =======================================================
-  app.post("/verify-gym-payment", verifyLimiter, async (req, res) => {
+  app.post("/verify-gym-payment", verifyLimiter, keepVerifyHandler("gym", async (req, res) => {
     try {
       const { order_id, payment_id, signature } = req.body;
       if (!order_id || !payment_id || !signature) return res.status(400).json({ success: false, error: "Missing fields" });
@@ -3477,7 +3482,7 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
       console.error("verifygympayment error: - server.js:3286", err);
       return res.status(500).json({ success: false, error: err.message || "Verification failed" });
     }
-  });
+  }));
 
   // =======================================================
   // 🏆 LEAGUES
@@ -6481,7 +6486,7 @@ app.post("/create-ballmachine-order", orderLimiter, async (req, res) => {
 // =============================================================================
 // ✅ VERIFY BALL MACHINE PAYMENT
 // =============================================================================
-app.post("/verify-ballmachine-payment", verifyLimiter, async (req, res) => {
+app.post("/verify-ballmachine-payment", verifyLimiter, keepVerifyHandler("ballmachine", async (req, res) => {
   let order_id = null;
   let payment_id_outer = null;
 
@@ -6783,7 +6788,7 @@ app.post("/verify-ballmachine-payment", verifyLimiter, async (req, res) => {
 
     return res.status(500).json({ success: false, error: err.message || "Verification failed" });
   }
-});
+}));
 
 // =============================================================================
 // ✅ CANCEL BALL MACHINE BOOKING (user-initiated)
@@ -7612,7 +7617,7 @@ app.post("/create-snooker-order", orderLimiter, async (req, res) => {
 // =============================================================================
 // ✅ VERIFY SNOOKER PAYMENT
 // =============================================================================
-app.post("/verify-snooker-payment", verifyLimiter, async (req, res) => {
+app.post("/verify-snooker-payment", verifyLimiter, keepVerifyHandler("snooker", async (req, res) => {
   let order_id = null;
   let payment_id_outer = null;
 
@@ -7840,7 +7845,7 @@ app.post("/verify-snooker-payment", verifyLimiter, async (req, res) => {
 
     return res.status(500).json({ success: false, error: err.message });
   }
-});
+}));
   // ✅ HEALTH CHECK
   // =======================================================
   app.get("/", (req, res) => res.send("Bookora server running ✅"));
@@ -8601,6 +8606,272 @@ app.get("/apl-refund-status/:registrationId", refundStatusLimiter, async (req, r
     }
   });
 
+
+  // =======================================================
+  // 🛟 PAYMENT SAFETY NET — booking even if the app closes
+  // =======================================================
+  // Problem this solves: a booking used to be written ONLY when the app called
+  // /verify-payment (or the snooker / gym / ball machine version) after the
+  // Razorpay sheet closed. If the player killed the app, lost network, or the
+  // phone closed the app while paying, that call never came: money captured,
+  // order stuck at "created", no booking.
+  //
+  // Now the server finishes the order itself, two ways:
+  //  1. /razorpay-webhook — Razorpay tells us "payment.captured" directly.
+  //  2. reconcilePayments() — every 15 min, looks at orders from the last 24 h
+  //     that are still "created"/"failed", asks Razorpay if they were paid, and
+  //     finishes them.
+  // Both run the SAME verify handlers the app uses (kept in VERIFY_HANDLERS),
+  // so a booking is written exactly as before and never twice: every handler
+  // checks orderStatus === "paid" inside its transaction.
+  // If the slot was taken meanwhile, or the date has already passed, or the
+  // order can't be booked, the player is refunded through sendRefund(), which
+  // never refunds the same payment twice.
+
+  const ORDER_TYPES = {
+    turf:        { collection: "orders",            bookingCollection: "bookings",            hasDate: true },
+    snooker:     { collection: "snookerOrders",     bookingCollection: "bookings",            hasDate: true },
+    gym:         { collection: "gymOrders",         bookingCollection: "memberships",         hasDate: false },
+    ballmachine: { collection: "ballMachineOrders", bookingCollection: "ballMachineBookings", hasDate: true },
+  };
+
+  const finalizeBusy = new Set();   // order ids being finished right now
+
+  // Run a verify handler from inside the server (no HTTP, no rate limit).
+  // The signature is made with our own KEY_SECRET, exactly like Razorpay's.
+  async function runVerifyHandler(type, orderId, paymentId) {
+    const handler = VERIFY_HANDLERS[type];
+    if (!handler) throw new Error(`No verify handler for ${type}`);
+    const signature = crypto.createHmac("sha256", process.env.KEY_SECRET)
+      .update(orderId + "|" + paymentId).digest("hex");
+    return new Promise((resolve, reject) => {
+      const res = {
+        statusCode: 200,
+        status(code) { this.statusCode = code; return this; },
+        json(body) { resolve({ status: this.statusCode, body: body || {} }); return this; },
+        send(body) { resolve({ status: this.statusCode, body: { raw: body } }); return this; },
+        set() { return this; }, setHeader() { return this; },
+      };
+      const req = {
+        body: { order_id: orderId, payment_id: paymentId, signature },
+        headers: {}, query: {}, params: {}, ip: "127.0.0.1", internalPaymentSafetyNet: true,
+      };
+      const timer = setTimeout(() => reject(new Error("verify handler timed out")), 90 * 1000);
+      const done = res.json.bind(res);
+      res.json = (body) => { clearTimeout(timer); return done(body); };
+      Promise.resolve(handler(req, res)).catch((e) => { clearTimeout(timer); reject(e); });
+    });
+  }
+
+  // "Tue Dec 15 2026" or "2026-12-15" → "2026-12-15" (null if unreadable)
+  function orderDayKey(dateString) {
+    if (!dateString) return null;
+    const s = String(dateString).trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+    const d = new Date(s);
+    if (isNaN(d.getTime())) return null;
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  }
+  function todayKeyIST() {
+    return new Date(Date.now() + 330 * 60 * 1000).toISOString().slice(0, 10);
+  }
+
+  async function findOrderType(orderId) {
+    for (const [type, cfg] of Object.entries(ORDER_TYPES)) {
+      const snap = await db.collection(cfg.collection).doc(orderId).get();
+      if (snap.exists) return { type, cfg, ref: snap.ref, data: snap.data() };
+    }
+    return null;
+  }
+
+  async function bookingExistsFor(cfg, orderId) {
+    const snap = await db.collection(cfg.bookingCollection).where("orderId", "==", orderId).limit(1).get();
+    return snap.empty ? null : snap.docs[0].id;
+  }
+
+  // Finish one paid order. source: "webhook" | "reconcile" | "manual".
+  // allowRefund: if it can't be booked, give the money back.
+  async function finalizePaidOrder(orderId, paymentId, { source, allowRefund = true, dryRun = false } = {}) {
+    if (finalizeBusy.has(orderId)) return { orderId, state: "busy" };
+    finalizeBusy.add(orderId);
+    const stamp = () => admin.firestore.FieldValue.serverTimestamp();
+    try {
+      const found = await findOrderType(orderId);
+      if (!found) return { orderId, state: "not_our_order" };
+      const { type, cfg, ref, data } = found;
+
+      const existing = await bookingExistsFor(cfg, orderId);
+      if (data.orderStatus === "paid" || existing) {
+        return { orderId, type, state: "already_booked", bookingId: existing || data.bookingId || data.membershipId || null };
+      }
+      if (data.orderStatus === "refunded" || data.paymentStatus === "refunded") {
+        return { orderId, type, state: "already_refunded" };
+      }
+
+      const payment = await razorpay.payments.fetch(paymentId);
+      if (payment.order_id !== orderId) return { orderId, type, state: "payment_order_mismatch" };
+      if (payment.status !== "captured") return { orderId, type, state: `payment_${payment.status}` };
+      if (Number(payment.amount_refunded || 0) > 0) return { orderId, type, state: "already_refunded_at_razorpay" };
+
+      // Slot day already gone → never create a booking in the past.
+      const dayKey  = cfg.hasDate ? orderDayKey(data.dateString) : null;
+      const dayGone = cfg.hasDate && dayKey && dayKey < todayKeyIST();
+
+      if (!dayGone) {
+        if (dryRun) return { orderId, type, state: "would_book", paymentId, amount: payment.amount / 100, userId: data.userId || null, dateString: data.dateString || null };
+        const r = await runVerifyHandler(type, orderId, paymentId);
+        if (r.body && r.body.success) {
+          await ref.update({ finalizedBy: source, finalizedAt: stamp() }).catch(() => {});
+          console.log(`🛟 ${type} order ${orderId} booked by ${source} - server.js`);
+          return { orderId, type, state: "booked", bookingId: r.body.bookingId || r.body.membershipId || null };
+        }
+        if (r.body && r.body.autoRefunded === true) {
+          console.log(`🛟 ${type} order ${orderId} slot taken, auto-refunded (${source}) - server.js`);
+          return { orderId, type, state: "refunded_slot_taken" };
+        }
+        // Could not book. Fall through to refund (only once the order is old
+        // enough that the app is surely not still finishing it).
+        console.warn(`🛟 ${type} order ${orderId} could not be booked (${source}): ${r.body?.error || r.status} - server.js`);
+        if (!allowRefund) return { orderId, type, state: "not_booked", error: r.body?.error || null };
+      }
+
+      // Re-check: the handler may have booked it after all.
+      const late = await bookingExistsFor(cfg, orderId);
+      if (late) return { orderId, type, state: "already_booked", bookingId: late };
+
+      const reason = dayGone ? "Slot date passed before booking was confirmed" : "Booking could not be confirmed after payment";
+      if (dryRun) return { orderId, type, state: "would_refund", reason, paymentId, amount: payment.amount / 100, userId: data.userId || null, dateString: data.dateString || null };
+
+      const rf = await sendRefund({
+        bookingRef: ref, bookingId: orderId, paymentId,
+        amountRupees: Number(payment.amount || 0) / 100, reason,
+      });
+      if (rf.ok) {
+        await ref.update({
+          orderStatus: "refunded", paymentStatus: "refunded", paymentId,
+          refundReason: reason, finalizedBy: source, finalizedAt: stamp(),
+        }).catch(() => {});
+        if (data.userId) {
+          sendPushToUser(data.userId, "💸 Payment refunded",
+            `We could not confirm your booking${data.turfName ? ` at ${data.turfName}` : data.gymName ? ` at ${data.gymName}` : ""}, so your ₹${Number(payment.amount || 0) / 100} is being refunded. It will reach you in 5–7 business days.`,
+            { screen: "bookings" });
+        }
+      } else {
+        await ref.update({ paymentId, safetyNetStatus: "needs_review", safetyNetError: rf.error || rf.state, finalizedAt: stamp() }).catch(() => {});
+      }
+      console.log(`🛟 ${type} order ${orderId} refund (${source}): ${rf.state} - server.js`);
+      return { orderId, type, state: rf.ok ? "refunded" : "refund_failed", reason, refund: rf.state, error: rf.error || null };
+    } catch (e) {
+      console.warn(`🛟 finalize ${orderId} failed (${source}): ${errMsg(e)} - server.js`);
+      return { orderId, state: "error", error: errMsg(e) };
+    } finally {
+      finalizeBusy.delete(orderId);
+    }
+  }
+
+  // ── 1. Razorpay webhook ─────────────────────────────────
+  // Razorpay Dashboard → Settings → Webhooks → Add:
+  //   URL:    https://<server>/razorpay-webhook
+  //   Secret: same value as RAZORPAY_WEBHOOK_SECRET on Render
+  //   Event:  payment.captured
+  app.post("/razorpay-webhook", async (req, res) => {
+    const secret = process.env.RAZORPAY_WEBHOOK_SECRET;
+    if (!secret) {
+      console.warn("⚠️ RAZORPAY_WEBHOOK_SECRET is not set  webhook ignored - server.js");
+      return res.status(503).json({ ok: false });
+    }
+    const got = String(req.headers["x-razorpay-signature"] || "");
+    const expected = crypto.createHmac("sha256", secret).update(req.rawBody || "").digest("hex");
+    const ok = got.length === expected.length && crypto.timingSafeEqual(Buffer.from(got), Buffer.from(expected));
+    if (!ok) return res.status(400).json({ ok: false, error: "Invalid signature" });
+
+    const event   = req.body?.event;
+    const payment = req.body?.payload?.payment?.entity;
+    res.json({ ok: true });   // answer fast; Razorpay only waits a few seconds
+
+    if (event !== "payment.captured" || !payment?.order_id || !payment?.id) return;
+    // Give the app ~20 s to finish the normal way first. If the app already
+    // booked it, finalizePaidOrder sees "already_booked" and does nothing.
+    setTimeout(() => {
+      finalizePaidOrder(payment.order_id, payment.id, { source: "webhook", allowRefund: false })
+        .then((r) => console.log(`🛟 webhook ${payment.order_id}: ${r.state} - server.js`))
+        .catch(() => {});
+    }, 20 * 1000);
+  });
+
+  // ── 2. Reconcile stuck orders ───────────────────────────
+  // Looks at orders created in the last `hours` hours (default 24) that are
+  // still "created" or "failed" and at least 10 minutes old.
+  async function reconcilePayments({ hours = 24, dryRun = false, limit = 150 } = {}) {
+    const since  = admin.firestore.Timestamp.fromMillis(Date.now() - hours * 3600 * 1000);
+    const minAge = Date.now() - 10 * 60 * 1000;
+    const results = [];
+    let checked = 0;
+
+    for (const [type, cfg] of Object.entries(ORDER_TYPES)) {
+      const snap = await db.collection(cfg.collection).where("createdAt", ">=", since).get();
+      for (const doc of snap.docs) {
+        if (checked >= limit) break;
+        const o = doc.data();
+        if (!["created", "failed"].includes(o.orderStatus)) continue;
+        if (o.safetyNetStatus === "no_payment" || o.safetyNetStatus === "needs_review") continue;
+        const created = o.createdAt?.toMillis?.() || 0;
+        if (!created || created > minAge) continue;
+        checked++;
+
+        try {
+          const pays = await razorpay.orders.fetchPayments(doc.id);
+          const cap  = (pays?.items || []).find((p) => p.status === "captured");
+          if (!cap) {
+            // Nothing paid. After 2 h stop asking Razorpay about it. A late
+            // payment still arrives through the webhook.
+            if (!dryRun && created < Date.now() - 2 * 3600 * 1000) {
+              await doc.ref.update({ safetyNetStatus: "no_payment" }).catch(() => {});
+            }
+            continue;
+          }
+          // Refund only if the order is 30+ min old (app surely gave up by then).
+          const oldEnough = created < Date.now() - 30 * 60 * 1000;
+          results.push(await finalizePaidOrder(doc.id, cap.id, { source: dryRun ? "manual" : "reconcile", allowRefund: oldEnough, dryRun }));
+        } catch (e) {
+          results.push({ orderId: doc.id, type, state: "error", error: errMsg(e) });
+        }
+      }
+    }
+    return { checked, results };
+  }
+
+  // Manual run (also lets you look back further, e.g. ?hours=720&dryRun=1).
+  // Auth: x-cron-secret header.
+  app.post("/reconcile-payments", async (req, res) => {
+    if (!process.env.CRON_SECRET || req.headers["x-cron-secret"] !== process.env.CRON_SECRET) {
+      return res.status(403).json({ success: false, error: "Forbidden" });
+    }
+    try {
+      const hours  = Math.min(Math.max(Number(req.query.hours || req.body?.hours || 24), 1), 24 * 60);
+      const dryRun = String(req.query.dryRun ?? req.body?.dryRun ?? "") === "1" || req.body?.dryRun === true;
+      const out = await reconcilePayments({ hours, dryRun, limit: 500 });
+      return res.json({ success: true, hours, dryRun, ...out });
+    } catch (e) {
+      return res.status(500).json({ success: false, error: errMsg(e) });
+    }
+  });
+
+  let reconcileBusy = false;
+  async function runReconcile() {
+    if (reconcileBusy) return;
+    reconcileBusy = true;
+    try {
+      const { checked, results } = await reconcilePayments();
+      const acted = results.filter((r) => !["already_booked", "busy"].includes(r.state));
+      if (acted.length) console.log(`🛟 reconcile: checked ${checked}`, JSON.stringify(acted), "- server.js");
+    } catch (e) {
+      console.warn("🛟 reconcile run failed: - server.js", errMsg(e));
+    } finally {
+      reconcileBusy = false;
+    }
+  }
+
   app.use((err, req, res, next) => {
     console.error("Global Error: - server.js:6885", err);
     res.status(500).json({ success: false, error: "Internal server error" });
@@ -8612,6 +8883,10 @@ app.get("/apl-refund-status/:registrationId", refundStatusLimiter, async (req, r
   const PORT = process.env.PORT || 5000;
   app.listen(PORT, () => {
     console.log(`Server running on ${PORT} ✅ - server.js:6894`);
+
+    // 🛟 Payment safety net: finish paid orders the app never confirmed.
+    setTimeout(runReconcile, 45 * 1000);
+    setInterval(runReconcile, 15 * 60 * 1000);
 
     // 🪙 Coins are credited by the server itself — every 15 min while awake,
     // and ~30s after it wakes up. The outside cron only has to keep it awake.
