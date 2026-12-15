@@ -3737,6 +3737,105 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
   });
 
   // =======================================================
+  // 🏏 APPLY CRICKET MATCH STATS (from the ball-by-ball scorer)
+  // The scorer used to add runs/wickets to every player's profile from the
+  // phone. Now the phone only calls this; the server reads the finished
+  // scorecard from matchScoring/{matchId}, checks the caller organises the
+  // match, and credits each linked player exactly once (statsApplied flag,
+  // inside one transaction so two calls can never double-count).
+  // =======================================================
+  app.post("/apply-match-stats", scoringLimiter, requireLeagueOwnerOrAdmin, async (req, res) => {
+    try {
+      const matchId = String(req.body?.matchId || "").trim();
+      if (!matchId) return res.status(400).json({ success: false, error: "matchId is required." });
+
+      const matchRef = db.collection("leagueMatches").doc(matchId);
+      const scRef    = db.collection("matchScoring").doc(matchId);
+
+      const result = await db.runTransaction(async (tx) => {
+        const [mSnap, sSnap] = await Promise.all([tx.get(matchRef), tx.get(scRef)]);
+        if (!mSnap.exists) return { code: 404, error: "Match not found." };
+        const match = mSnap.data();
+        if (req.callerRole !== "admin" && match.organizerId !== req.callerUid) {
+          return { code: 403, error: "Only the match organiser can do this." };
+        }
+        if (!sSnap.exists) return { code: 400, error: "No scorecard for this match." };
+        const sc = sSnap.data();
+        if (sc.statsApplied === true) return { code: 200, already: true, credited: 0 };
+        if (sc.status !== "completed") return { code: 400, error: "Match is not finished yet." };
+
+        // Same maths the scorer used on the phone.
+        const by = new Map();
+        const get = (uid, teamName) => {
+          let a = by.get(uid);
+          if (!a) { a = { runs: 0, wickets: 0, fifties: 0, hundreds: 0, teamName }; by.set(uid, a); }
+          return a;
+        };
+        const inn1 = sc.innings1 || {};
+        const batCards = [
+          [inn1.battingCard || [], inn1.teamName || ""],
+          [sc.battingCard || [], sc.battingTeamName || ""],
+        ];
+        const bowlCards = [
+          [inn1.bowlingCard || [], sc.battingTeamName || ""],
+          [sc.bowlingCard || [], sc.bowlingTeamName || ""],
+        ];
+        for (const [cards, teamName] of batCards) {
+          for (const c of cards) {
+            if (!c || !c.uid) continue;
+            const a = get(String(c.uid), teamName);
+            const runs = Math.max(0, Math.min(1000, Number(c.runs || 0)));
+            a.runs += runs;
+            if (runs >= 100) a.hundreds += 1;
+            else if (runs >= 50) a.fifties += 1;
+          }
+        }
+        for (const [cards, teamName] of bowlCards) {
+          for (const c of cards) {
+            if (!c || !c.uid) continue;
+            get(String(c.uid), teamName).wickets += Math.max(0, Math.min(10, Number(c.wickets || 0)));
+          }
+        }
+
+        // Reads must come before writes in a transaction.
+        const uids = Array.from(by.keys()).slice(0, 60);
+        const refs = uids.map((u) => db.collection("playerProfiles").doc(u));
+        const snaps = refs.length ? await tx.getAll(...refs) : [];
+
+        const inc = admin.firestore.FieldValue.increment;
+        let credited = 0;
+        snaps.forEach((snap, i) => {
+          if (!snap.exists) return;   // no profile: nothing to credit
+          const a = by.get(uids[i]);
+          const won  = sc.winnerTeamName != null && a.teamName === sc.winnerTeamName;
+          const tied = sc.winnerTeamName == null;
+          tx.update(refs[i], {
+            "stats.matches": inc(1),
+            "stats.runs":    inc(a.runs),
+            "stats.wickets": inc(a.wickets),
+            ...(a.fifties  ? { "stats.fifties":  inc(a.fifties)  } : {}),
+            ...(a.hundreds ? { "stats.hundreds": inc(a.hundreds) } : {}),
+            ...(tied ? { "stats.draws": inc(1) } : won ? { "stats.wins": inc(1) } : { "stats.losses": inc(1) }),
+          });
+          credited += 1;
+        });
+
+        tx.set(scRef, {
+          statsApplied: true,
+          statsAppliedAt: admin.firestore.FieldValue.serverTimestamp(),
+        }, { merge: true });
+        return { code: 200, credited };
+      });
+
+      if (result.code !== 200) return res.status(result.code).json({ success: false, error: result.error });
+      return res.json({ success: true, credited: result.credited, already: !!result.already });
+    } catch (e) {
+      console.error("apply-match-stats error:", e);
+      return res.status(500).json({ success: false, error: "Could not credit player stats." });
+    }
+  });
+
+  // =======================================================
   // 📊 UPDATE MATCH SCORE + AUTO PLAYER STATS ENGINE
   // When status = "completed": writes wins/losses/draws to
   // every playerProfiles/{uid} for players in both teams.
@@ -5334,6 +5433,18 @@ How to answer:
           }, { merge: true });
         }
         isNew = !u || (u.role === "user" && !u.phone);
+
+        // Old player logging in by OTP: the number is now proven theirs, so
+        // matches a host added for it before join their profile (as at signup).
+        if (u && u.role === "user" && !isNew) {
+          try {
+            const prof = await db.collection("playerProfiles").doc(uid).get();
+            if (prof.exists) {
+              const open = await openPlaceholderIds(d);
+              if (open.length) await autoMergePlaceholders(uid, open);
+            }
+          } catch (e) { console.warn("phone-login placeholder link failed (nonfatal):", e.message); }
+        }
       } else {
         // 2. Brand-new number: make a login for it (the account itself is
         //    made by /complete-signup once they add name + city).
