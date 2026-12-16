@@ -53,7 +53,8 @@ const express    = require("express");
   });
 
    const leagueHostLimiter = rateLimit({
-    windowMs: 60 * 60 * 1000, max: 60,
+    // Setting up a league is many small edits (teams, groups, dates), so 300/hour.
+    windowMs: 60 * 60 * 1000, max: 300,
     standardHeaders: true, legacyHeaders: false, handler: rateLimitHandler,
   });
  
@@ -3618,6 +3619,7 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
       if (req.callerRole !== "admin" && leagueSnap.data().organizerId !== req.callerUid) {
         return res.status(403).json({ error: "You don't manage this league" });
       }
+      if (leagueSnap.data().status === "completed") return res.status(400).json({ success: false, error: LEAGUE_LOCKED });
       const maxT = Number(leagueSnap.data().maxTeams || 0);
       if (maxT > 0 && Number(leagueSnap.data().teamCount || 0) >= maxT) {
         return res.status(400).json({ error: `This league is full (${maxT} teams).` });
@@ -3626,15 +3628,9 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
       // ── Build clean player list ───────────────────────────────────────────────
       // players is an array of: { name, uid?, playonId? }
       // uid and playonId are optional — players without a Playon ID are still accepted
-      const cleanPlayers = Array.isArray(players)
-        ? players
-            .filter((p) => p && String(p.name || "").trim())
-            .map((p) => ({
-              name: String(p.name).trim(),
-              ...(p.uid      ? { uid: String(p.uid).trim() }           : {}),
-              ...(p.playonId ? { playonId: String(p.playonId).trim() } : {}),
-            }))
-        : [];
+      let cleanPlayers;
+      try { cleanPlayers = await cleanLeaguePlayers(players, req.callerUid); }
+      catch (e) { return res.status(400).json({ success: false, error: e.message }); }
 
       // ── Extract playerUids[] — top-level array for easy querying ─────────────
       // This is what "My Leagues" and "Stats" screens query later:
@@ -3642,6 +3638,7 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
       const playerUids = cleanPlayers
         .filter((p) => p.uid)
         .map((p) => p.uid);
+      if (new Set(playerUids).size !== playerUids.length) return res.status(400).json({ success: false, error: "The same player is in this team twice (check the mobile numbers)." });
 
       const dup = await findPlayerInOtherTeam(leagueId, playerUids, null);
       if (dup) return res.status(400).json({ error: dup });
@@ -3691,6 +3688,7 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
       if (req.callerRole !== "admin" && league.organizerId !== req.callerUid) {
         return res.status(403).json({ success: false, error: "You don't manage this league." });
       }
+      if (league.status === "completed") return res.status(400).json({ success: false, error: LEAGUE_LOCKED });
 
       const [aSnap, bSnap] = await Promise.all([
         db.collection("leagueTeams").doc(teamAId).get(),
@@ -4314,6 +4312,47 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
     return { ref, data: snap.data() };
   }
 
+  // A completed league is final: nothing changes until the organiser reopens it.
+  const LEAGUE_LOCKED = "This league is completed. Reopen it on the league's Home tab first.";
+  function leagueIsLocked(own, res) {
+    if (own && own.data && own.data.status === "completed") {
+      res.status(400).json({ success: false, error: LEAGUE_LOCKED });
+      return true;
+    }
+    return false;
+  }
+  async function matchLeagueLocked(m, res) {
+    if (!m.leagueId) return false;
+    const l = await db.collection("leagues").doc(String(m.leagueId)).get();
+    if (l.exists && l.data().status === "completed") {
+      res.status(400).json({ success: false, error: LEAGUE_LOCKED });
+      return true;
+    }
+    return false;
+  }
+
+  // League team players: { name, uid? , phone? }. A player with a mobile
+  // number and no uid is linked to the member who owns the number, or to a
+  // placeholder profile they claim at signup. The number itself isn't stored.
+  async function cleanLeaguePlayers(players, callerUid) {
+    const list = (Array.isArray(players) ? players : [])
+      .filter((p) => p && String(p.name || "").trim())
+      .slice(0, 40);
+    const out = [];
+    for (const p of list) {
+      const name = String(p.name).trim().slice(0, 40);
+      let uid = p.uid ? String(p.uid).trim() : "";
+      if (!uid && p.phone) {
+        const d = tenDigits(p.phone);
+        if (!d) throw new Error(`${name}'s mobile number is not a valid 10-digit number.`);
+        const prof = await profileForPhone(d, { name, create: true, callerUid, from: "league-team" });
+        if (prof) uid = prof.uid;
+      }
+      out.push({ name, ...(uid ? { uid } : {}), ...(p.playonId ? { playonId: String(p.playonId).trim() } : {}) });
+    }
+    return out;
+  }
+
   // A linked player may sit in only one team of a league.
   async function findPlayerInOtherTeam(leagueId, uids, exceptTeamId) {
     if (!uids.length) return null;
@@ -4455,6 +4494,7 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
       if (!tSnap.exists) return res.status(404).json({ success: false, error: "Team not found." });
       const own = await ownedLeague(req, res, tSnap.data().leagueId);
       if (!own) return;
+      if (leagueIsLocked(own, res)) return;
 
       const up = {};
       if (name !== undefined) {
@@ -4473,14 +4513,9 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
         up.pointsAdjustNote = String(req.body.pointsAdjustNote || "").trim().slice(0, 80);
       }
       if (players !== undefined) {
-        const clean = (Array.isArray(players) ? players : [])
-          .filter((p) => p && String(p.name || "").trim())
-          .slice(0, 40)
-          .map((p) => ({
-            name: String(p.name).trim().slice(0, 40),
-            ...(p.uid ? { uid: String(p.uid).trim() } : {}),
-            ...(p.playonId ? { playonId: String(p.playonId).trim() } : {}),
-          }));
+        let clean;
+        try { clean = await cleanLeaguePlayers(players, req.callerUid); }
+        catch (e) { return res.status(400).json({ success: false, error: e.message }); }
         const uids = clean.filter((p) => p.uid).map((p) => p.uid);
         if (new Set(uids).size !== uids.length) return res.status(400).json({ success: false, error: "The same player is in this team twice." });
         const dup = await findPlayerInOtherTeam(own.ref.id, uids, tRef.id);
@@ -4524,6 +4559,7 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
       if (!tSnap.exists) return res.status(404).json({ success: false, error: "Team not found." });
       const own = await ownedLeague(req, res, tSnap.data().leagueId);
       if (!own) return;
+      if (leagueIsLocked(own, res)) return;
 
       const [asA, asB] = await Promise.all([
         db.collection("leagueMatches").where("teamAId", "==", tRef.id).get(),
@@ -4547,6 +4583,7 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
     try {
       const own = await ownedLeague(req, res, req.body.leagueId);
       if (!own) return;
+      if (leagueIsLocked(own, res)) return;
       const map = req.body.groups && typeof req.body.groups === "object" ? req.body.groups : {};
       const ts = await db.collection("leagueTeams").where("leagueId", "==", own.ref.id).get();
       const batch = db.batch();
@@ -4569,6 +4606,7 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
     try {
       const own = await ownedLeague(req, res, req.body.leagueId);
       if (!own) return;
+      if (leagueIsLocked(own, res)) return;
       const list = Array.isArray(req.body.matches) ? req.body.matches : [];
       if (!list.length) return res.status(400).json({ success: false, error: "No matches to add." });
       if (list.length > 200) return res.status(400).json({ success: false, error: "At most 200 matches at once." });
@@ -4621,6 +4659,7 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
       if (req.callerRole !== "admin" && m.organizerId !== req.callerUid) {
         return res.status(403).json({ success: false, error: "You don't manage this match." });
       }
+      if (await matchLeagueLocked(m, res)) return;
       const up = {};
       if (date !== undefined)      up.date      = String(date || "").trim().slice(0, 20);
       if (startTime !== undefined) up.startTime = String(startTime || "").trim().slice(0, 20);
@@ -4655,6 +4694,13 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
         if (m.status === "live") return res.status(400).json({ success: false, error: "This match is being scored live. Finish it in the scorer." });
         if (m.status === "completed" && !m.quickResult) return res.status(400).json({ success: false, error: "This match was scored ball by ball. Edit it in the scorer." });
         const int = (v, max) => { const n = Math.round(Number(v)); return Number.isFinite(n) && n >= 0 && n <= max ? n : null; };
+        // All out = every batter but one, from the league's players-per-side rule (11 a side → 10).
+        let maxW = 10;
+        if (m.leagueId) {
+          const lg = await db.collection("leagues").doc(String(m.leagueId)).get();
+          const side = Number(lg.exists ? lg.data().rules?.playersPerSide : 0);
+          if (Number.isFinite(side) && side >= 2 && side <= 15) maxW = side - 1;
+        }
         const balls = (v) => {
           const t = String(v ?? "").trim();
           if (!/^\d{1,3}(\.[0-5])?$/.test(t)) return null;
@@ -4662,7 +4708,7 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
           return Number(o) * 6 + Number(b || 0);
         };
         const sA = int(qr.scoreA, 999), sB = int(qr.scoreB, 999);
-        const wA = int(qr.wicketsA, 10), wB = int(qr.wicketsB, 10);
+        const wA = int(qr.wicketsA, maxW), wB = int(qr.wicketsB, maxW);
         const bA = balls(qr.oversA), bB = balls(qr.oversB);
         if ([sA, sB, wA, wB, bA, bB].some((x) => x === null)) {
           return res.status(400).json({ success: false, error: "Check the runs, wickets and overs (like 19.4)." });
@@ -4675,7 +4721,7 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
         if (fS > cS) { win = firstId; text = `${fName} won by ${fS - cS} run${fS - cS === 1 ? "" : "s"}`; }
         else if (cS > fS) {
           win = aFirst ? (m.teamBId || "teamB") : (m.teamAId || "teamA");
-          const left = Math.max(0, 10 - cW);
+          const left = Math.max(0, maxW - cW);
           text = `${cName} won by ${left} wicket${left === 1 ? "" : "s"}`;
         }
         const ov = (b) => `${Math.floor(b / 6)}.${b % 6}`;
@@ -4683,19 +4729,23 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
           status: "completed", quickResult: true,
           scoreA: sA, scoreB: sB, wicketsA: wA, wicketsB: wB,
           ballsA: bA, ballsB: bB, oversA: ov(bA), oversB: ov(bB),
+          allOutA: wA >= maxW, allOutB: wB >= maxW, noResult: false,
           battingTeam: firstId, target: fS + 1,
           winnerId: win, tieBreakWinner: false,
           result: text, liveSummary: text,
         });
       }
 
-      // A tie in a knockout needs a winner (super over, toss…).
+      // A tie or a washed-out knockout needs a team going through (super over, toss…).
       if (winnerId !== undefined) {
-        if (m.status !== "completed") return res.status(400).json({ success: false, error: "Finish the match first." });
+        const washedOut = m.status === "abandoned" || m.noResult === true;
+        if (m.status !== "completed" && !washedOut) return res.status(400).json({ success: false, error: "Finish the match first." });
+        if (m.stage !== "knockout" && washedOut) return res.status(400).json({ success: false, error: "Only a knockout match needs a team to go through." });
         const ok = [m.teamAId || "teamA", m.teamBId || "teamB"];
         if (!ok.includes(winnerId)) return res.status(400).json({ success: false, error: "Winner must be one of the two teams." });
         const wName = winnerId === ok[0] ? m.teamAName : m.teamBName;
-        Object.assign(up, { winnerId, tieBreakWinner: true, result: `${m.result || "Match tied"} · ${wName} won the tie-break` });
+        const base = washedOut ? "No result" : (m.result || "Match tied").split(" · ")[0];
+        Object.assign(up, { winnerId, tieBreakWinner: true, result: `${base} · ${wName} goes through` });
       }
 
       up.updatedAt = admin.firestore.FieldValue.serverTimestamp();
@@ -4716,6 +4766,7 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
       if (!/^\d{4}-\d{2}-\d{2}$/.test(String(fromDate || ""))) return res.status(400).json({ success: false, error: "fromDate must be YYYY-MM-DD." });
       const own = await ownedLeague(req, res, leagueId);
       if (!own) return;
+      if (leagueIsLocked(own, res)) return;
       const snap = await db.collection("leagueMatches").where("leagueId", "==", own.ref.id).get();
       const move = (d) => {
         const [y, mo, da] = d.split("-").map(Number);
@@ -4750,8 +4801,16 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
       if (req.callerRole !== "admin" && m.organizerId !== req.callerUid) {
         return res.status(403).json({ success: false, error: "You don't manage this match." });
       }
+      if (await matchLeagueLocked(m, res)) return;
       if (["live", "completed", "finished"].includes(m.status) && req.body.force !== true) {
         return res.status(400).json({ success: false, error: "This match has a score. Abandon it instead, or confirm delete." });
+      }
+      // The next knockout round was made from this result: delete that round first.
+      if (m.stage === "knockout" && m.leagueId) {
+        const later = await db.collection("leagueMatches").where("leagueId", "==", m.leagueId).where("stage", "==", "knockout").get();
+        if (later.docs.some((d) => Number(d.data().round || 1) > Number(m.round || 1))) {
+          return res.status(400).json({ success: false, error: "The next knockout round was made from this result. Delete the later round first." });
+        }
       }
       await deleteInChunks([mRef, db.collection("matchScoring").doc(mRef.id)]);
       res.json({ success: true });
