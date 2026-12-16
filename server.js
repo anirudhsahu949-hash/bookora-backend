@@ -1237,6 +1237,13 @@ const offerLimiter = rateLimit({
       if (!turfDoc.exists) return res.status(404).json({ error: "Turf not found" });
       const turf = turfDoc.data();
 
+      // ── Owners can't book their own venue ("Switch to User" side) ──
+      // Stops self-bookings that would earn coins / cashback or inflate
+      // revenue. 200 + success:false so every app version shows the sentence.
+      if (turf.ownerId && userId && turf.ownerId === userId) {
+        return res.json({ success: false, ownVenue: true, error: "This is your own venue. Owners can't book their own venue from the user side. Use Block Slots in your owner dashboard instead." });
+      }
+
       // ── A snooker / pool club is not a turf (protects old app versions) ──
       // Builds made before the snooker work don't know venueType "snooker", so
       // on those phones a club shows as an ordinary turf card and this endpoint
@@ -2306,6 +2313,10 @@ const offerLimiter = rateLimit({
       const bookingDoc = await bookingRef.get();
       if (!bookingDoc.exists) return res.status(404).json({ success: false, error: "Booking not found" });
       const booking = bookingDoc.data();
+      // Owners may only cancel bookings on their own turfs.
+      if (req.callerRole !== "admin" && booking.ownerId !== req.callerUid) {
+        return res.status(403).json({ success: false, error: "You can only cancel bookings on your own turfs." });
+      }
       if (booking.status === "cancelled") return res.status(400).json({ success: false, error: "Already cancelled" });
 
       const paidAmount   = Number(booking.paidAmount || booking.advanceAmount || 0);
@@ -3018,6 +3029,10 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
   // =======================================================
   app.post("/create-owner", adminActionLimiter, requireAdminOrOwner, async (req, res) => {
     try {
+      // Only PlayOn admin makes owner accounts (an owner could make more owners).
+      if (req.callerRole !== "admin") {
+        return res.status(403).json({ success: false, error: "Admins only." });
+      }
       const { name, email, phone, password, businessName, location, description,
               bankAccountNo, bankIfsc, bankName, bankUpi } = req.body;
 
@@ -3063,7 +3078,15 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
   // =======================================================
   app.post("/create-operator", adminActionLimiter, requireAdminOrOwner, async (req, res) => {
     try {
-      const { name, email, phone, password, ownerId, turfId, turfName } = req.body;
+      const { name, email, phone, password, turfId, turfName } = req.body;
+      // An owner can only add operators to their own account and turfs.
+      const ownerId = req.callerRole === "admin" ? req.body.ownerId : req.callerUid;
+      if (req.callerRole !== "admin" && turfId) {
+        const t = await db.collection("turfs").doc(String(turfId)).get();
+        if (!t.exists || t.data().ownerId !== req.callerUid) {
+          return res.status(403).json({ success: false, error: "You can only add operators to your own turfs." });
+        }
+      }
       const chk = await checkStaffPhone(phone, false);
       if (chk.error) return res.status(409).json({ success: false, error: chk.error });
       const userRecord = await admin.auth().createUser({ email, password, displayName: name });
@@ -3146,6 +3169,15 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
     try {
       const { uid } = req.params;
       if (!uid) return res.status(400).json({ success: false, error: "uid is required" });
+
+      // Owners may only remove their OWN operators, never other accounts.
+      if (req.callerRole !== "admin") {
+        const target = await db.collection("users").doc(uid).get();
+        const t = target.exists ? target.data() : null;
+        if (!t || !["turf-operator", "operator"].includes(t.role) || t.ownerId !== req.callerUid) {
+          return res.status(403).json({ success: false, error: "You can only remove your own operators." });
+        }
+      }
 
       const turfSnap = await db.collection("turfs").where("ownerId", "==", uid).get();
       if (!turfSnap.empty) {
@@ -3326,6 +3358,10 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
       const gymDoc = await db.collection("gyms").doc(gymId).get();
       if (!gymDoc.exists) return res.status(404).json({ error: "Gym not found" });
       const gym = gymDoc.data();
+      // Owners can't buy a membership at their own gym ("Switch to User" side).
+      if (gym.ownerId && userId && gym.ownerId === userId) {
+        return res.json({ success: false, ownVenue: true, error: "This is your own gym. Owners can't buy a membership at their own gym." });
+      }
       if (gym.active === false) return res.status(400).json({ error: "This gym is not currently available" });
 
       const maxMembers = Number(gym.maxMembers || 0);
@@ -4901,6 +4937,10 @@ How to answer:
   // =======================================================
   app.post("/send-admin-notification", requireAdminOrOwner, async (req, res) => {
     try {
+      // Push to all users is an admin tool only.
+      if (req.callerRole !== "admin") {
+        return res.status(403).json({ success: false, error: "Admins only." });
+      }
       const { title, body, userId, role, data, imageUrl, cityIds, waitlistCity } = req.body;
       if (!title || !body) return res.status(400).json({ success: false, error: "title and body are required" });
 
@@ -6426,6 +6466,10 @@ app.post("/create-ballmachine-order", orderLimiter, async (req, res) => {
     const turfDoc = await db.collection("turfs").doc(turfId).get();
     if (!turfDoc.exists) return res.status(404).json({ error: "Turf not found" });
     const turf = turfDoc.data();
+    // Owners can't book their own venue ("Switch to User" side).
+    if (turf.ownerId && userId && turf.ownerId === userId) {
+      return res.json({ success: false, ownVenue: true, error: "This is your own venue. Owners can't book their own venue from the user side. Use Block Slots in your owner dashboard instead." });
+    }
     if (turf.ballMachineEnabled !== true) {
       return res.status(400).json({ error: "Ball Machine is not available at this venue" });
     }
@@ -7527,6 +7571,10 @@ app.post("/create-snooker-order", orderLimiter, async (req, res) => {
     const turfDoc = await db.collection("turfs").doc(turfId).get();
     if (!turfDoc.exists) return res.status(404).json({ error: "Club not found" });
     const turf = turfDoc.data();
+    // Owners can't book their own venue ("Switch to User" side).
+    if (turf.ownerId && userId && turf.ownerId === userId) {
+      return res.json({ success: false, ownVenue: true, error: "This is your own venue. Owners can't book their own venue from the user side. Use Block Slots in your owner dashboard instead." });
+    }
     if (turf.venueType !== "snooker") {
       return res.status(400).json({ error: "This venue is not a snooker / pool club" });
     }
@@ -8340,6 +8388,9 @@ app.post("/verify-apl-payment", verifyLimiter, async (req, res) => {
 //      by Razorpay, so we never promise it.
 // =============================================================================
 app.post("/refund-apl-registration", adminActionLimiter, requireAdminOrOwner, async (req, res) => {
+  if (req.callerRole !== "admin") {
+    return res.status(403).json({ success: false, error: "Admins only." });
+  }
   const registrationId = aplClean(req.body.registrationId, 120);
   const reason         = aplClean(req.body.reason, 120) || "Not picked in the auction";
   if (!registrationId) {
