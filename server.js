@@ -465,10 +465,10 @@ const offerLimiter = rateLimit({
       const decoded = await admin.auth().verifyIdToken(token);
       const userDoc = await db.collection("users").doc(decoded.uid).get();
       if (!userDoc.exists) return res.status(401).json({ success: false, error: "User not found" });
-      const role = userDoc.data().role;
-      if (role !== "admin" && role !== "league-owner" && role !== "user") {
-        return res.status(403).json({ success: false, error: "Forbidden — league owner or admin only" });
-      }
+      // Every signed-in member may host (players, league owners, turf owners
+      // and their staff). Each route still checks that the caller organises
+      // the league or match it changes. A user doc without a role is a player.
+      const role = userDoc.data().role || "user";
       req.callerUid  = decoded.uid;
       req.callerRole = role;
       req.callerName = userDoc.data().name || "";
@@ -3534,8 +3534,10 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
       const ht = hostType === "open" ? "open" : "managed";
 
       if (!name || !String(name).trim()) return res.status(400).json({ success: false, error: "League name is required." });
+      if (String(name).trim().length > 80) return res.status(400).json({ success: false, error: "League name can be at most 80 letters." });
       if (!sport || !String(sport).trim()) return res.status(400).json({ success: false, error: "Sport is required." });
       if (!LEAGUE_FORMATS.includes(format)) return res.status(400).json({ success: false, error: "Invalid league format." });
+      if (startDate && !isRealDay(String(startDate).trim())) return res.status(400).json({ success: false, error: "Start date is not a real date." });
       if (!city || !String(city).trim()) return res.status(400).json({ success: false, error: "City is required." });
 
       let fee   = Number(entryFee || 0);
@@ -3546,20 +3548,30 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
         if (isNaN(fee) || fee < 0) return res.status(400).json({ success: false, error: "Entry fee must be 0 or more." });
         if (isNaN(teams) || teams < 2) return res.status(400).json({ success: false, error: "Max teams must be at least 2." });
       } else {
+        // Self-managed: fee is only shown on the league page, the host collects it.
         if (isNaN(fee) || fee < 0) fee = 0;
         if (isNaN(teams) || teams < 0) teams = 0;
       }
+      if (fee > 10000000) return res.status(400).json({ success: false, error: "Entry fee is too high." });
+      if (teams > 64) return res.status(400).json({ success: false, error: "A league can have at most 64 teams." });
+      fee = Math.round(fee); teams = Math.floor(teams);
       if (isNaN(prize) || prize < 0 || prize > 100) return res.status(400).json({ success: false, error: "Prize pool % must be 0–100." });
 
-      const extra = leagueExtras({ season, endDate, groups, logoUrl, qualifyPerGroup, pointsWin, pointsDraw, rules, prizes, organizerPhone }, format);
+      const { matchType, category } = req.body;
+      const extra = leagueExtras({ season, endDate, groups, logoUrl, qualifyPerGroup, pointsWin, pointsDraw, rules, prizes, organizerPhone, matchType, category }, format);
       if (extra.error) return res.status(400).json({ success: false, error: extra.error });
+      if (startDate && extra.fields.endDate && extra.fields.endDate < String(startDate).trim())
+        return res.status(400).json({ success: false, error: "End date can't be before the start date." });
+      const pwin = extra.fields.pointsWin ?? 2, pdraw = extra.fields.pointsDraw ?? 1;
+      if (format !== "knockout" && pdraw > pwin)
+        return res.status(400).json({ success: false, error: "Points for a draw can't be more than points for a win." });
 
       const ref = db.collection("leagues").doc();
       await ref.set({
         ...extra.fields,
         name: String(name).trim(), sport: String(sport).trim(), format, hostType: ht,
-        city: String(city).trim(), venue: venue ? String(venue).trim() : "",
-        description: description ? String(description).trim() : "",
+        city: String(city).trim().slice(0, 60), venue: venue ? String(venue).trim().slice(0, 120) : "",
+        description: description ? String(description).trim().slice(0, 1000) : "",
         startDate: startDate ? String(startDate).trim() : "",
         registrationDeadline: ht === "open" && registrationDeadline ? String(registrationDeadline).trim() : "",
         entryFee: fee, maxTeams: teams, prizePoolPercent: prize,
@@ -3715,22 +3727,40 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
   });
 
 
+  // =======================================================
+  // ⚡ CREATE QUICK MATCH (Start a match: two teams, no league)
+  // Everything is checked and saved here in one go: teams, photos, squads,
+  // captains and match settings. Phone numbers are only used to find (or
+  // make) each player's PlayOn profile; they are never written on the match,
+  // because anyone can open a match.
+  // =======================================================
+  const QUICK_SPORTS = ["Cricket", "Football", "Badminton", "Pickleball", "Volleyball", "Basketball"];
+  const QUICK_MAX_SQUAD = 30;
+
+  // "4:00 PM" → minutes after midnight, or -1 if it isn't that shape.
+  function clockMinutes(t) {
+    const m = String(t || "").trim().match(/^(\d{1,2}):(\d{2})\s?(AM|PM)$/i);
+    if (!m) return -1;
+    let h = Number(m[1]); const min = Number(m[2]);
+    if (h < 1 || h > 12 || min > 59) return -1;
+    if (m[3].toUpperCase() === "PM" && h < 12) h += 12;
+    if (m[3].toUpperCase() === "AM" && h === 12) h = 0;
+    return h * 60 + min;
+  }
+
   app.post("/create-quick-match", leagueHostLimiter, requireLeagueOwnerOrAdmin, async (req, res) => {
     try {
-      const { teamAName, teamBName, sport, date, startTime, endTime, venue,
-              teamAIconName, teamAIconColor, teamBIconName, teamBIconColor } = req.body;
- 
-      const nameA = String(teamAName || "").trim();
-      const nameB = String(teamBName || "").trim();
-      const sp    = String(sport || "").trim();
- 
-      if (!nameA || !nameB) return res.status(400).json({ success: false, error: "Both team names are required." });
-      if (nameA.length > 40 || nameB.length > 40) return res.status(400).json({ success: false, error: "Team names must be 40 characters or fewer." });
-      if (nameA.toLowerCase() === nameB.toLowerCase()) return res.status(400).json({ success: false, error: "A team cannot play itself." });
-      if (!sp) return res.status(400).json({ success: false, error: "Sport is required." });
-      if (!date || !String(date).trim()) return res.status(400).json({ success: false, error: "Match date is required." });
- 
-      // ── Sanitize badges (same whitelist as /add-team) ──────────────────────
+      const b = req.body || {};
+      const str = (v, max) => String(v ?? "").trim().replace(/\s+/g, " ").slice(0, max);
+      const bad = (error) => res.status(400).json({ success: false, error });
+
+      // ── Teams ──────────────────────────────────────────────────────────
+      const nameA = String(b.teamAName || "").trim();
+      const nameB = String(b.teamBName || "").trim();
+      if (!nameA || !nameB) return bad("Both team names are required.");
+      if (nameA.length > 40 || nameB.length > 40) return bad("Team names must be 40 characters or fewer.");
+      if (nameA.toLowerCase() === nameB.toLowerCase()) return bad("A team cannot play itself.");
+
       const ALLOWED_TEAM_ICONS = [
         "shield", "shield-half", "flame", "flash", "paw", "skull", "rocket",
         "star", "diamond", "planet", "thunderstorm", "trophy", "ribbon",
@@ -3738,30 +3768,111 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
       ];
       const cleanIcon  = (n) => (ALLOWED_TEAM_ICONS.includes(String(n || "")) ? String(n) : null);
       const cleanColor = (c) => (/^#[0-9A-Fa-f]{6}$/.test(String(c || "")) ? String(c) : null);
- 
-      const iconA = cleanIcon(teamAIconName);
-      const iconB = cleanIcon(teamBIconName);
- 
+      const cleanPhoto = (u) => {
+        const x = String(u || "").trim();
+        return /^https:\/\/\S{4,500}$/.test(x) ? x : null;
+      };
+      const iconA = cleanIcon(b.teamAIconName);
+      const iconB = cleanIcon(b.teamBIconName);
+
+      // ── Sport and settings ─────────────────────────────────────────────
+      const sport = QUICK_SPORTS.find((x) => x.toLowerCase() === String(b.sport || "").trim().toLowerCase());
+      if (!sport) return bad("Pick a sport from the list.");
+      const r = b.rules || {};
+      const num = (v, lo, hi) => { const n = Math.floor(Number(v)); return n >= lo && n <= hi ? n : 0; };
+      const rules = {
+        matchType:      str(r.matchType, 40),
+        playersPerSide: num(r.playersPerSide, 1, 15),
+        overs:          sport === "Cricket" ? num(r.overs, 1, 50) : 0,
+        ballType:       sport === "Cricket" ? str(r.ballType, 30) : "",
+        matchMinutes:   ["Football", "Basketball"].includes(sport) ? num(r.matchMinutes, 1, 180) : 0,
+        scoring:        ["Badminton", "Pickleball", "Volleyball"].includes(sport) ? str(r.scoring, 40) : "",
+      };
+      if (sport === "Cricket" && !rules.overs) return bad("Overs per side must be between 1 and 50.");
+
+      // ── Date, time, venue ──────────────────────────────────────────────
+      const date = String(b.date || "").trim();
+      if (!isRealDay(date)) return bad("Pick a real match date.");
+      const dayMs = Date.UTC(...date.split("-").map((x, i) => Number(x) - (i === 1 ? 1 : 0)));
+      const todayIst = new Date(Date.now() + 330 * 60000);
+      const todayMs = Date.UTC(todayIst.getUTCFullYear(), todayIst.getUTCMonth(), todayIst.getUTCDate());
+      if (dayMs < todayMs - 30 * 86400000) return bad("The match date is more than 30 days ago.");
+      if (dayMs > todayMs + 365 * 86400000) return bad("The match date is more than a year away.");
+      const startTime = str(b.startTime, 10);
+      const endTime   = str(b.endTime, 10);
+      const sMin = startTime ? clockMinutes(startTime) : null;
+      const eMin = endTime ? clockMinutes(endTime) : null;
+      if (sMin === -1 || eMin === -1) return bad("Pick the time from the clock.");
+      if (sMin !== null && eMin !== null && eMin <= sMin) return bad("End time must be after the start time.");
+      const venue = str(b.venue, 60);
+
+      // ── Squads ─────────────────────────────────────────────────────────
+      // Each player: { name, phone?, isCaptain? }. Uids sent by the phone are
+      // ignored: the server finds the profile from the number itself.
+      const readSquad = (list, label) => {
+        if (list != null && !Array.isArray(list)) throw new Error(`${label}: player list is not valid.`);
+        const out = (list || [])
+          .map((p) => ({ name: str(p?.name, 40), phone: p?.phone ? tenDigits(p.phone) : "", rawPhone: String(p?.phone || "").trim(), isCaptain: p?.isCaptain === true }))
+          .filter((p) => p.name || p.rawPhone);
+        if (out.length > QUICK_MAX_SQUAD) throw new Error(`${label} has more than ${QUICK_MAX_SQUAD} players.`);
+        for (const p of out) {
+          if (!p.name) throw new Error(`${label}: every player needs a name.`);
+          if (p.rawPhone && !p.phone) throw new Error(`${label}: ${p.name}'s number is not a valid 10-digit mobile.`);
+        }
+        let capSeen = false;
+        out.forEach((p) => { if (p.isCaptain) { if (capSeen) p.isCaptain = false; capSeen = true; } });
+        return out;
+      };
+      let sqA, sqB;
+      try { sqA = readSquad(b.teamAPlayers, nameA); sqB = readSquad(b.teamBPlayers, nameB); }
+      catch (e) { return bad(e.message); }
+
+      const seen = new Map();
+      for (const [label, sq] of [[nameA, sqA], [nameB, sqB]]) {
+        for (const p of sq) {
+          if (!p.phone) continue;
+          if (seen.has(p.phone)) return bad(`${p.name} (${label}) has the same number as ${seen.get(p.phone)}. One player can be added only once.`);
+          seen.set(p.phone, `${p.name} (${label})`);
+        }
+      }
+
+      // Everything is valid: now find or make each numbered player's profile.
+      const byPhone = new Map();
+      for (const p of [...sqA, ...sqB]) {
+        if (!p.phone || byPhone.has(p.phone)) continue;
+        byPhone.set(p.phone, await profileForPhone(p.phone, { name: p.name, create: true, callerUid: req.callerUid, from: "quick-match" }));
+      }
+      const usedUids = new Set();
+      const finish = (sq) => sq.map((p) => {
+        const prof = p.phone ? byPhone.get(p.phone) : null;
+        const uid = prof && !usedUids.has(prof.uid) ? prof.uid : null;   // one profile, one player
+        if (uid) usedUids.add(uid);
+        return { name: p.name, isCaptain: p.isCaptain, ...(uid ? { uid } : {}) };
+      });
+      const playersA = finish(sqA);
+      const playersB = finish(sqB);
+
       const ref = db.collection("leagueMatches").doc();
       await ref.set({
         // ── Quick-match identity ──────────────────────────
         leagueId:   null,
         type:       "quick_match",
         leagueName: "Quick Match",   // existing match cards render this label as-is
- 
+
         // ── Inline teams (no leagueTeams docs) ────────────
         teamAId: null, teamAName: nameA,
         teamBId: null, teamBName: nameB,
-        teamAIconName: iconA, teamAIconColor: iconA ? cleanColor(teamAIconColor) : null,
-        teamBIconName: iconB, teamBIconColor: iconB ? cleanColor(teamBIconColor) : null,
- 
-        // ── Schedule ──────────────────────────────────────
-        sport:     sp,
-        date:      String(date).trim(),
-        startTime: startTime ? String(startTime).trim() : "",
-        endTime:   endTime   ? String(endTime).trim()   : "",
-        venue:     venue     ? String(venue).trim()     : "",
- 
+        teamAIconName: iconA, teamAIconColor: iconA ? cleanColor(b.teamAIconColor) : null,
+        teamBIconName: iconB, teamBIconColor: iconB ? cleanColor(b.teamBIconColor) : null,
+        teamAPhotoUrl: cleanPhoto(b.teamAPhotoUrl),
+        teamBPhotoUrl: cleanPhoto(b.teamBPhotoUrl),
+        teamAPlayers: playersA,
+        teamBPlayers: playersB,
+        playerUids: Array.from(usedUids),   // lets "For you" find this match for every linked player
+
+        // ── Schedule and settings ─────────────────────────
+        sport, rules, date, startTime, endTime, venue,
+
         // ── State ─────────────────────────────────────────
         status: "scheduled", scoreA: 0, scoreB: 0, winnerId: null,
         liveSummary: "",
@@ -3769,11 +3880,11 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
         organizerName: req.callerName || "",
         createdAt: admin.firestore.FieldValue.serverTimestamp(),
       });
- 
-      return res.json({ success: true, matchId: ref.id });
+
+      return res.json({ success: true, matchId: ref.id, linked: usedUids.size });
     } catch (e) {
-      console.error("createquickmatch error: - server.js:3526", e);
-      return res.status(400).json({ success: false, error: e.message });
+      console.error("createquickmatch error:", e);
+      return res.status(500).json({ success: false, error: "Could not create the match. Please try again." });
     }
   });
 
@@ -3793,6 +3904,25 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
       const matchRef = db.collection("leagueMatches").doc(matchId);
       const scRef    = db.collection("matchScoring").doc(matchId);
 
+      // Squads decide who can be credited, and for which side. A uid that is
+      // not in either squad is never credited, whatever the scorecard says.
+      const pre = await matchRef.get();
+      if (!pre.exists) return res.status(404).json({ success: false, error: "Match not found." });
+      const pm = pre.data();
+      const sideOf = new Map();   // uid -> "A" | "B"
+      const addSquad = (list, side) => (Array.isArray(list) ? list : []).forEach((p) => { if (p && p.uid) sideOf.set(String(p.uid), side); });
+      if (pm.teamAId && pm.teamBId) {
+        const [ta, tb] = await Promise.all([
+          db.collection("leagueTeams").doc(pm.teamAId).get(),
+          db.collection("leagueTeams").doc(pm.teamBId).get(),
+        ]);
+        addSquad(ta.exists ? ta.data().players : [], "A");
+        addSquad(tb.exists ? tb.data().players : [], "B");
+      } else {
+        addSquad(pm.teamAPlayers, "A");
+        addSquad(pm.teamBPlayers, "B");
+      }
+
       const result = await db.runTransaction(async (tx) => {
         const [mSnap, sSnap] = await Promise.all([tx.get(matchRef), tx.get(scRef)]);
         if (!mSnap.exists) return { code: 404, error: "Match not found." };
@@ -3804,67 +3934,167 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
         const sc = sSnap.data();
         if (sc.statsApplied === true) return { code: 200, already: true, credited: 0 };
         if (sc.status !== "completed") return { code: 400, error: "Match is not finished yet." };
+        const v4 = Number(sc.version || 0) >= 4;
+        if (v4 && sc.finalized !== true) return { code: 400, error: "Confirm the result first." };
 
-        // Same maths the scorer used on the phone.
+        const markDone = (extra) => tx.set(scRef, {
+          statsApplied: true, statsAppliedAt: admin.firestore.FieldValue.serverTimestamp(), ...(extra || {}),
+        }, { merge: true });
+
+        // Abandoned: no result, nothing to credit.
+        if (sc.abandoned === true) { markDone(); return { code: 200, credited: 0 }; }
+
+        // The two innings of the match itself. A super over is never counted.
+        const inn1 = sc.innings1 || null;
+        const inn2 = Number(sc.innings || 0) >= 3 ? (sc.innings2 || null) : {
+          teamId: sc.battingTeamId, teamName: sc.battingTeamName, runs: sc.runs, wickets: sc.wickets, balls: sc.balls,
+          extras: sc.extras, battingCard: sc.battingCard, bowlingCard: sc.bowlingCard, timeline: sc.timeline,
+        };
+        const innings = [inn1, inn2].filter(Boolean);
+        if (!innings.length) return { code: 400, error: "The scorecard is empty." };
+
+        // ── Do the numbers add up? (scorer v4 keeps every one of these true) ──
+        if (v4) {
+          const oversLimit = Number(sc.mainOversLimit || sc.oversLimit || 0);
+          const num = (x) => Number(x || 0);
+          for (const inn of innings) {
+            const label = inn.teamName || "an innings";
+            const bat = inn.battingCard || [], bowl = inn.bowlingCard || [], tl = inn.timeline || [];
+            const ex = inn.extras || {};
+            const extras = num(ex.wides) + num(ex.noballs) + num(ex.byes) + num(ex.legbyes);
+            const legal = tl.filter((b) => { const l = String(b?.label || ""); return !l.startsWith("Wd") && !l.startsWith("Nb"); }).length;
+            const problems = [];
+            if (bat.reduce((t, c) => t + num(c.runs), 0) + extras !== num(inn.runs)) problems.push("batters + extras is not the total");
+            if (tl.reduce((t, b) => t + num(b.runs), 0) !== num(inn.runs)) problems.push("ball list does not match the total");
+            if (legal !== num(inn.balls)) problems.push("ball count does not match the overs");
+            if (bowl.reduce((t, c) => t + num(c.balls), 0) !== num(inn.balls)) problems.push("bowlers' overs do not match");
+            if (bat.filter((c) => c.out).length !== num(inn.wickets)) problems.push("wickets do not match");
+            if (bowl.reduce((t, c) => t + num(c.wickets), 0) > num(inn.wickets)) problems.push("bowlers have more wickets than fell");
+            if (oversLimit > 0 && num(inn.balls) > oversLimit * 6) problems.push("more overs than allowed");
+            if (bat.some((c) => num(c.runs) > num(c.balls) * 6 || num(c.runs) > 400)) problems.push("a batter has impossible runs");
+            if (bowl.some((c) => num(c.wickets) > 10)) problems.push("a bowler has impossible wickets");
+            if (problems.length) return { code: 400, error: `Scorecard numbers don't add up for ${label}: ${problems.join(", ")}. Stats were not added.` };
+          }
+        }
+
+        // ── Per player, from the two innings ─────────────────────────────────
         const by = new Map();
-        const get = (uid, teamName) => {
+        const get = (uid) => {
           let a = by.get(uid);
-          if (!a) { a = { runs: 0, wickets: 0, fifties: 0, hundreds: 0, teamName }; by.set(uid, a); }
+          if (!a) {
+            a = { batted: false, runs: 0, balls: 0, fours: 0, sixes: 0, out: false, how: "",
+                  bowled: false, bBalls: 0, bRuns: 0, wickets: 0, maidens: 0,
+                  catches: 0, runOuts: 0, stumpings: 0 };
+            by.set(uid, a);
+          }
           return a;
         };
-        const inn1 = sc.innings1 || {};
-        const batCards = [
-          [inn1.battingCard || [], inn1.teamName || ""],
-          [sc.battingCard || [], sc.battingTeamName || ""],
-        ];
-        const bowlCards = [
-          [inn1.bowlingCard || [], sc.battingTeamName || ""],
-          [sc.bowlingCard || [], sc.bowlingTeamName || ""],
-        ];
-        for (const [cards, teamName] of batCards) {
-          for (const c of cards) {
-            if (!c || !c.uid) continue;
-            const a = get(String(c.uid), teamName);
-            const runs = Math.max(0, Math.min(1000, Number(c.runs || 0)));
-            a.runs += runs;
-            if (runs >= 100) a.hundreds += 1;
-            else if (runs >= 50) a.fifties += 1;
+        const ok = (uid) => !!uid && sideOf.has(String(uid));
+        for (const inn of innings) {
+          for (const c of inn.battingCard || []) {
+            if (c && ok(c.uid)) {
+              const a = get(String(c.uid));
+              a.batted = true;
+              a.runs += Math.max(0, Math.min(400, Number(c.runs || 0)));
+              a.balls += Math.max(0, Number(c.balls || 0));
+              a.fours += Math.max(0, Number(c.fours || 0));
+              a.sixes += Math.max(0, Number(c.sixes || 0));
+              a.out = !!c.out; a.how = String(c.dismissal || "");
+            }
+            if (c && c.out && ok(c.fielderUid)) {
+              const f = get(String(c.fielderUid));
+              if (c.howOut === "caught") f.catches += 1;
+              else if (c.howOut === "runout") f.runOuts += 1;
+              else if (c.howOut === "stumped") f.stumpings += 1;
+            }
+          }
+          for (const c of inn.bowlingCard || []) {
+            if (!c || !ok(c.uid)) continue;
+            const a = get(String(c.uid));
+            a.bowled = true;
+            a.bBalls += Math.max(0, Number(c.balls || 0));
+            a.bRuns += Math.max(0, Number(c.runs || 0));
+            a.wickets += Math.max(0, Math.min(10, Number(c.wickets || 0)));
+            a.maidens += Math.max(0, Number(c.maidens || 0));
           }
         }
-        for (const [cards, teamName] of bowlCards) {
-          for (const c of cards) {
-            if (!c || !c.uid) continue;
-            get(String(c.uid), teamName).wickets += Math.max(0, Math.min(10, Number(c.wickets || 0)));
-          }
-        }
+        // Everyone in a playing XI gets the match, even without batting or bowling.
+        const xi = sc.playingXIPlayers || {};
+        Object.values(xi).forEach((list) => (Array.isArray(list) ? list : []).forEach((p) => { if (p && ok(p.uid)) get(String(p.uid)); }));
+
+        // Who won, as side A / B.
+        const aId = match.teamAId || "teamA", bId = match.teamBId || "teamB";
+        let winSide = null;
+        if (sc.winnerTeamId) winSide = sc.winnerTeamId === aId ? "A" : sc.winnerTeamId === bId ? "B" : null;
+        else if (sc.winnerTeamName) winSide = sc.winnerTeamName === match.teamAName ? "A" : sc.winnerTeamName === match.teamBName ? "B" : null;
+        const tied = winSide == null;
 
         // Reads must come before writes in a transaction.
-        const uids = Array.from(by.keys()).slice(0, 60);
+        const uids = Array.from(by.keys()).slice(0, 80);
         const refs = uids.map((u) => db.collection("playerProfiles").doc(u));
         const snaps = refs.length ? await tx.getAll(...refs) : [];
 
         const inc = admin.firestore.FieldValue.increment;
+        const now = admin.firestore.FieldValue.serverTimestamp();
         let credited = 0;
         snaps.forEach((snap, i) => {
           if (!snap.exists) return;   // no profile: nothing to credit
-          const a = by.get(uids[i]);
-          const won  = sc.winnerTeamName != null && a.teamName === sc.winnerTeamName;
-          const tied = sc.winnerTeamName == null;
-          tx.update(refs[i], {
+          const uid = uids[i];
+          const a = by.get(uid);
+          const side = sideOf.get(uid);
+          const won = !tied && side === winSide;
+          const old = (snap.data() && snap.data().stats) || {};
+          const up = {
             "stats.matches": inc(1),
-            "stats.runs":    inc(a.runs),
-            "stats.wickets": inc(a.wickets),
-            ...(a.fifties  ? { "stats.fifties":  inc(a.fifties)  } : {}),
-            ...(a.hundreds ? { "stats.hundreds": inc(a.hundreds) } : {}),
             ...(tied ? { "stats.draws": inc(1) } : won ? { "stats.wins": inc(1) } : { "stats.losses": inc(1) }),
+            "stats.runs": inc(a.runs),
+            "stats.wickets": inc(a.wickets),
+          };
+          if (a.batted) {
+            up["stats.battingInnings"] = inc(1);
+            up["stats.ballsFaced"] = inc(a.balls);
+            if (a.fours) up["stats.fours"] = inc(a.fours);
+            if (a.sixes) up["stats.sixes"] = inc(a.sixes);
+            if (!a.out) up["stats.notOuts"] = inc(1);
+            if (a.out && a.runs === 0) up["stats.ducks"] = inc(1);
+            if (a.runs >= 100) up["stats.hundreds"] = inc(1);
+            else if (a.runs >= 50) up["stats.fifties"] = inc(1);
+            if (a.runs > Number(old.highestScore || 0)) { up["stats.highestScore"] = a.runs; up["stats.highestScoreNotOut"] = !a.out; }
+          }
+          if (a.bowled) {
+            up["stats.bowlingInnings"] = inc(1);
+            up["stats.ballsBowled"] = inc(a.bBalls);
+            up["stats.runsConceded"] = inc(a.bRuns);
+            if (a.maidens) up["stats.maidens"] = inc(a.maidens);
+            if (a.wickets >= 5) up["stats.fiveWickets"] = inc(1);
+            else if (a.wickets >= 3) up["stats.threeWickets"] = inc(1);
+            const bw = Number(old.bestBowlingWickets || 0), br = Number(old.bestBowlingRuns ?? 9999);
+            if (a.wickets > bw || (a.wickets === bw && a.wickets > 0 && a.bRuns < br)) {
+              up["stats.bestBowlingWickets"] = a.wickets; up["stats.bestBowlingRuns"] = a.bRuns;
+            }
+          }
+          if (a.catches) up["stats.catches"] = inc(a.catches);
+          if (a.runOuts) up["stats.runOuts"] = inc(a.runOuts);
+          if (a.stumpings) up["stats.stumpings"] = inc(a.stumpings);
+          tx.update(refs[i], up);
+
+          // One record per player per match, for "recent matches" and form.
+          tx.set(db.collection("playerMatchStats").doc(`${matchId}_${uid}`), {
+            uid, matchId, leagueId: match.leagueId || null, sport: "Cricket",
+            date: match.date || null,
+            teamName: side === "A" ? match.teamAName || "" : match.teamBName || "",
+            opponent: side === "A" ? match.teamBName || "" : match.teamAName || "",
+            result: tied ? "tied" : won ? "won" : "lost",
+            matchResult: String(sc.result || ""),
+            batting: a.batted ? { runs: a.runs, balls: a.balls, fours: a.fours, sixes: a.sixes, out: a.out, dismissal: a.how } : null,
+            bowling: a.bowled ? { balls: a.bBalls, runs: a.bRuns, wickets: a.wickets, maidens: a.maidens } : null,
+            fielding: { catches: a.catches, runOuts: a.runOuts, stumpings: a.stumpings },
+            createdAt: now,
           });
           credited += 1;
         });
 
-        tx.set(scRef, {
-          statsApplied: true,
-          statsAppliedAt: admin.firestore.FieldValue.serverTimestamp(),
-        }, { merge: true });
+        markDone({ statsCredited: credited });
         return { code: 200, credited };
       });
 
@@ -3980,11 +4210,26 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
     return /^https:\/\/\S{4,500}$/.test(t) ? t : null;
   }
 
+  // A real calendar day as YYYY-MM-DD (2026-02-31 is refused).
+  function isRealDay(s) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+    const [y, m, d] = s.split("-").map(Number);
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+  }
+
   // Optional league settings shared by create and update.
   function leagueExtras(b, format) {
     const fields = {};
     if (b.season !== undefined)  fields.season  = String(b.season || "").trim().slice(0, 40);
-    if (b.endDate !== undefined) fields.endDate = String(b.endDate || "").trim().slice(0, 20);
+    if (b.endDate !== undefined) {
+      const e = String(b.endDate || "").trim();
+      if (e && !isRealDay(e)) return { error: "End date is not a real date." };
+      fields.endDate = e;
+    }
+    // Match type (Box cricket, 7-a-side, Doubles…) and who can play (Open, Under-19…)
+    if (b.matchType !== undefined) fields.matchType = String(b.matchType || "").trim().slice(0, 40);
+    if (b.category !== undefined) fields.category = String(b.category || "").trim().slice(0, 30);
     if (b.logoUrl !== undefined) fields.logoUrl = cleanHttpsUrl(b.logoUrl);
     if (format === "groups_knockout" && b.groups !== undefined) {
       const g = Number(b.groups);
@@ -4012,10 +4257,18 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
       const r = b.rules && typeof b.rules === "object" ? b.rules : {};
       const int = (v, lo, hi) => { const n = Number(v); return v !== "" && v != null && Number.isInteger(n) && n >= lo && n <= hi ? n : null; };
       const str = (v, max) => String(v || "").trim().slice(0, max);
+      const bad = (v, lo, hi) => v !== "" && v != null && v !== 0 && int(v, lo, hi) === null;
+      if (bad(r.overs, 1, 50)) return { error: "Overs must be 1 to 50." };
+      if (bad(r.squadSize, 1, 30)) return { error: "Players per squad must be 1 to 30." };
+      if (bad(r.playersPerSide, 1, 15)) return { error: "Players per side must be 1 to 15." };
+      if (bad(r.matchMinutes, 5, 120)) return { error: "Match length must be 5 to 120 minutes." };
       fields.rules = {
         overs: int(r.overs, 1, 50),
         ballType: str(r.ballType, 30),
         squadSize: int(r.squadSize, 1, 30),
+        playersPerSide: int(r.playersPerSide, 1, 15),
+        matchMinutes: int(r.matchMinutes, 5, 120),
+        scoring: str(r.scoring, 40),
         tieRule: str(r.tieRule, 60),
         reportingTime: str(r.reportingTime, 40),
         other: str(r.other, 600),
@@ -4025,6 +4278,8 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
     if (b.prizes !== undefined) {
       const p = b.prizes && typeof b.prizes === "object" ? b.prizes : {};
       const amt = (v) => { const n = Math.round(Number(v || 0)); return Number.isFinite(n) && n > 0 && n <= 10000000 ? n : 0; };
+      for (const k of ["winner", "runnerUp", "mvp"])
+        if (Number(p[k] || 0) > 10000000) return { error: "A prize can be at most ₹1,00,00,000." };
       fields.prizes = { winner: amt(p.winner), runnerUp: amt(p.runnerUp), mvp: amt(p.mvp) };
     }
     // Organiser's contact number for the Call button.
@@ -4095,16 +4350,50 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
       text("description", 1000); text("startDate", 20);
       if (up.name === "") return res.status(400).json({ success: false, error: "League name is required." });
       if (up.city === "") return res.status(400).json({ success: false, error: "City is required." });
+      if (up.startDate && !isRealDay(up.startDate)) return res.status(400).json({ success: false, error: "Start date is not a real date." });
 
+      // Sport, format and groups decide the fixtures, so they are locked once fixtures exist.
+      let fixturesExist = null;
+      const hasFixtures = async () => {
+        if (fixturesExist === null) {
+          const any = await db.collection("leagueMatches").where("leagueId", "==", own.ref.id).limit(1).get();
+          fixturesExist = !any.empty;
+        }
+        return fixturesExist;
+      };
+      if (up.sport !== undefined && up.sport.toLowerCase() !== String(own.data.sport || "").toLowerCase() && await hasFixtures())
+        return res.status(400).json({ success: false, error: "Delete the fixtures first to change the sport." });
       if (b.format !== undefined && b.format !== own.data.format) {
         if (!LEAGUE_FORMATS.includes(b.format)) return res.status(400).json({ success: false, error: "Invalid league format." });
-        const any = await db.collection("leagueMatches").where("leagueId", "==", own.ref.id).limit(1).get();
-        if (!any.empty) return res.status(400).json({ success: false, error: "Delete the fixtures first to change the format." });
+        if (await hasFixtures()) return res.status(400).json({ success: false, error: "Delete the fixtures first to change the format." });
         up.format = b.format;
       }
+      if (b.groups !== undefined && Number(b.groups) !== Number(own.data.groups || 0) && (up.format || own.data.format) === "groups_knockout" && await hasFixtures())
+        return res.status(400).json({ success: false, error: "Delete the fixtures first to change the number of groups." });
       const extra = leagueExtras(b, up.format || own.data.format);
       if (extra.error) return res.status(400).json({ success: false, error: extra.error });
       Object.assign(up, extra.fields);
+
+      const start = up.startDate !== undefined ? up.startDate : String(own.data.startDate || "");
+      const end = up.endDate !== undefined ? up.endDate : String(own.data.endDate || "");
+      if (start && end && end < start) return res.status(400).json({ success: false, error: "End date can't be before the start date." });
+      const fmt = up.format || own.data.format;
+      const pw = up.pointsWin ?? own.data.pointsWin ?? 2, pd = up.pointsDraw ?? own.data.pointsDraw ?? 1;
+      if (fmt !== "knockout" && pd > pw) return res.status(400).json({ success: false, error: "Points for a draw can't be more than points for a win." });
+
+      // Entry fee (shown only) and team limit, both editable later.
+      if (b.entryFee !== undefined && (own.data.hostType || "managed") !== "open") {
+        const fee = Math.round(Number(b.entryFee || 0));
+        if (!Number.isFinite(fee) || fee < 0 || fee > 10000000) return res.status(400).json({ success: false, error: "Entry fee must be 0 or more." });
+        up.entryFee = fee;
+      }
+      if (b.maxTeams !== undefined) {
+        const mt = Math.floor(Number(b.maxTeams || 0));
+        if (!Number.isFinite(mt) || mt < 0 || mt > 64) return res.status(400).json({ success: false, error: "Max teams must be 0 to 64." });
+        const tc = Number(own.data.teamCount || 0);
+        if (mt > 0 && mt < tc) return res.status(400).json({ success: false, error: `This league already has ${tc} teams.` });
+        up.maxTeams = mt;
+      }
 
       if (b.status !== undefined) {
         if (!["registration_open", "ongoing", "completed"].includes(b.status))
@@ -5146,6 +5435,71 @@ How to answer:
   const PROFILE_SPORTS = ["Cricket", "Football", "Badminton", "Pickleball", "Swimming"];
   const STAT_KEYS = ["matches", "wins", "losses", "draws", "runs", "wickets", "fifties", "hundreds", "goals", "assists", "points"];
   const zeroStats = () => Object.fromEntries(STAT_KEYS.map((k) => [k, 0]));
+  // Cricket detail counters the scorer adds (summed when a placeholder is claimed).
+  const EXTRA_SUM_KEYS = [
+    "battingInnings", "ballsFaced", "fours", "sixes", "notOuts", "ducks",
+    "bowlingInnings", "ballsBowled", "runsConceded", "maidens", "threeWickets", "fiveWickets",
+    "catches", "runOuts", "stumpings",
+  ];
+
+  // Stat updates for joining placeholder profiles into a real one: totals are
+  // added, highest score and best bowling keep the better figure.
+  function mergeStatsUpdate(target, sources) {
+    const inc = (v) => admin.firestore.FieldValue.increment(v);
+    const add = zeroStats();
+    const up = {};
+    [...STAT_KEYS, ...EXTRA_SUM_KEYS].forEach((k) => {
+      const v = sources.reduce((a, st) => a + Number(st[k] || 0), 0);
+      if (STAT_KEYS.includes(k)) add[k] = v;
+      if (v) up[`stats.${k}`] = inc(v);
+    });
+    let hs = Number(target.highestScore || 0);
+    let bw = Number(target.bestBowlingWickets || 0), br = Number(target.bestBowlingRuns ?? 9999);
+    sources.forEach((st) => {
+      const h = Number(st.highestScore || 0);
+      if (h > hs) { hs = h; up["stats.highestScore"] = h; up["stats.highestScoreNotOut"] = !!st.highestScoreNotOut; }
+      const w = Number(st.bestBowlingWickets || 0), r = Number(st.bestBowlingRuns ?? 9999);
+      if (w > 0 && (w > bw || (w === bw && r < br))) {
+        bw = w; br = r; up["stats.bestBowlingWickets"] = w; up["stats.bestBowlingRuns"] = r;
+      }
+    });
+    return { up, add };
+  }
+
+  // After a claim, team lists, match lists and per-match records still carry the
+  // placeholder's id. Point them at the real player so taps open the right
+  // profile and "my matches" queries find them. Best effort, never throws.
+  async function repointPlaceholders(fromIds, toUid) {
+    for (const id of fromIds) {
+      try {
+        const [teams, matches, records] = await Promise.all([
+          db.collection("leagueTeams").where("playerUids", "array-contains", id).get(),
+          db.collection("leagueMatches").where("playerUids", "array-contains", id).get(),
+          db.collection("playerMatchStats").where("uid", "==", id).get(),
+        ]);
+        const swapList = (arr) => Array.isArray(arr)
+          ? arr.map((p) => (p && p.uid === id ? { ...p, uid: toUid } : p)) : arr;
+        const swapUids = (arr) => Array.from(new Set((arr || []).map((u) => (u === id ? toUid : u))));
+        const writes = [];
+        teams.docs.forEach((d) => writes.push([d.ref, {
+          players: swapList(d.data().players), playerUids: swapUids(d.data().playerUids),
+        }]));
+        matches.docs.forEach((d) => {
+          const m = d.data();
+          const up = { playerUids: swapUids(m.playerUids) };
+          if (Array.isArray(m.teamAPlayers)) up.teamAPlayers = swapList(m.teamAPlayers);
+          if (Array.isArray(m.teamBPlayers)) up.teamBPlayers = swapList(m.teamBPlayers);
+          writes.push([d.ref, up]);
+        });
+        records.docs.forEach((d) => writes.push([d.ref, { uid: toUid, fromPlaceholder: id }]));
+        for (let i = 0; i < writes.length; i += 400) {
+          const batch = db.batch();
+          writes.slice(i, i + 400).forEach(([ref, up]) => batch.update(ref, up));
+          await batch.commit();
+        }
+      } catch (e) { console.warn("repoint placeholder failed (nonfatal):", id, e.message); }
+    }
+  }
 
   // "+91 98765 43210", "098765 43210", "919876543210" → "9876543210" (or "" if not a valid Indian mobile)
   function tenDigits(raw) {
@@ -5518,27 +5872,30 @@ How to answer:
   async function autoMergePlaceholders(uid, placeholders) {
     const profRef = db.collection("playerProfiles").doc(uid);
     const ids = placeholders.map((s) => s.id);
-    return db.runTransaction(async (tx) => {
-      const snaps = await Promise.all(ids.map((id) => tx.get(db.collection("playerProfiles").doc(id))));
-      const add = zeroStats();
+    const out = await db.runTransaction(async (tx) => {
+      const [me, ...snaps] = await Promise.all([
+        tx.get(profRef),
+        ...ids.map((id) => tx.get(db.collection("playerProfiles").doc(id))),
+      ]);
       const taken = [];
+      const sources = [];
       snaps.forEach((s) => {
         if (!s.exists || s.data().claimedBy) return;
-        const st = s.data().stats || {};
-        STAT_KEYS.forEach((k) => { add[k] += Number(st[k] || 0); });
+        sources.push(s.data().stats || {});
         taken.push(s.ref);
       });
+      const { up, add } = mergeStatsUpdate((me.exists && me.data().stats) || {}, sources);
       taken.forEach((ref) => tx.update(ref, {
         claimedBy: uid, claimedAt: admin.firestore.FieldValue.serverTimestamp(),
         mergedInto: uid, isPublic: false, claimedVia: "otp",
       }));
-      const inc = {};
-      STAT_KEYS.forEach((k) => { if (add[k]) inc[`stats.${k}`] = admin.firestore.FieldValue.increment(add[k]); });
       if (taken.length) {
-        tx.update(profRef, { ...inc, mergedProfileIds: admin.firestore.FieldValue.arrayUnion(...taken.map((x) => x.id)) });
+        tx.update(profRef, { ...up, mergedProfileIds: admin.firestore.FieldValue.arrayUnion(...taken.map((x) => x.id)) });
       }
       return { merged: taken.length, stats: add, mergedIds: taken.map((x) => x.id) };
     });
+    if (out.merged) await repointPlaceholders(out.mergedIds, uid);
+    return out;
   }
 
   // -------------------------------------------------------
@@ -5768,56 +6125,68 @@ How to answer:
   // Body: { phone, name?, createIfMissing? }
   // Returns only name, city, sport, photo. Never the number or email.
   // -------------------------------------------------------
+  // Whose PlayOn profile is this number? Member first, then an open
+  // placeholder; with create=true a new placeholder is made so the player's
+  // stats have a home until they sign up. Returns null when nobody has it.
+  async function profileForPhone(d, { name = "", create = false, callerUid = null, from = "team" } = {}) {
+    const pick = (id, p, isPlaceholder) => ({ uid: id, isPlaceholder, displayName: p.displayName || "Player" });
+
+    // 1. A member who owns this number
+    let ownerUid = null;
+    const ph = await db.collection("phoneIndex").doc(d).get();
+    if (ph.exists) ownerUid = ph.data().uid;
+    if (!ownerUid) {   // members who joined before phoneIndex existed
+      const u = await db.collection("users").where("phone", "in", phoneShapes(d)).limit(1).get();
+      if (!u.empty) ownerUid = u.docs[0].id;
+    }
+    if (ownerUid) {
+      const p = await db.collection("playerProfiles").doc(ownerUid).get();
+      if (p.exists) return pick(ownerUid, p.data(), false);
+      const u = await db.collection("users").doc(ownerUid).get();
+      return pick(ownerUid, { displayName: u.data()?.name }, false);
+    }
+
+    // 2. A placeholder made earlier for this number
+    const open = await openPlaceholderIds(d);
+    if (open.length) return pick(open[0].id, open[0].data(), true);
+
+    // 3. Nobody yet
+    if (!create) return null;
+    const clean = String(name || "").trim().slice(0, 60) || "Player";
+    const ref = db.collection("playerProfiles").doc();
+    await ref.set({
+      displayName: clean, displayNameLower: clean.toLowerCase(),
+      city: "", sports: [],
+      isImported: true, claimedBy: null, claimedAt: null,
+      stats: zeroStats(),
+      rating: 0, isProPlayer: false, isPublic: true,
+      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      createdBy: callerUid,
+      createdFrom: String(from || "team"),
+    });
+    await db.collection("placeholderIndex").doc(d).set({
+      ids: admin.firestore.FieldValue.arrayUnion(ref.id),
+      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    }, { merge: true });
+    return { uid: ref.id, isPlaceholder: true, displayName: clean, created: true };
+  }
+
+  // -------------------------------------------------------
+  // POST /lookup-player-by-phone   (hosts building a team)
+  // Body: { phone, name?, createIfMissing? }
+  // Returns only the profile name. Never the number, email, city or sport,
+  // so typing random numbers tells a stranger nothing about the person.
+  // -------------------------------------------------------
   app.post("/lookup-player-by-phone", phoneLookupLimiter, requireAuth, async (req, res) => {
     try {
       const d = tenDigits(req.body?.phone);
       if (!d) return res.status(400).json({ success: false, error: "Enter a valid 10-digit mobile number." });
-
-      const pick = (id, p, isPlaceholder) => ({
-        success: true, found: true, uid: id, isPlaceholder,
-        displayName: p.displayName || "Player",
-        city: p.city || "", sport: Array.isArray(p.sports) ? (p.sports[0] || "") : "",
-        photoURL: p.photoURL || "",
+      const p = await profileForPhone(d, {
+        name: req.body?.name, create: req.body?.createIfMissing === true,
+        callerUid: req.callerUid, from: req.body?.from,
       });
-
-      // 1. A member who owns this number
-      let ownerUid = null;
-      const ph = await db.collection("phoneIndex").doc(d).get();
-      if (ph.exists) ownerUid = ph.data().uid;
-      if (!ownerUid) {   // members who joined before phoneIndex existed
-        const u = await db.collection("users").where("phone", "in", phoneShapes(d)).limit(1).get();
-        if (!u.empty) ownerUid = u.docs[0].id;
-      }
-      if (ownerUid) {
-        const p = await db.collection("playerProfiles").doc(ownerUid).get();
-        if (p.exists) return res.json(pick(ownerUid, p.data(), false));
-        const u = await db.collection("users").doc(ownerUid).get();
-        return res.json(pick(ownerUid, { displayName: u.data()?.name, city: u.data()?.cityName || u.data()?.city }, false));
-      }
-
-      // 2. A placeholder made earlier for this number
-      const open = await openPlaceholderIds(d);
-      if (open.length) return res.json(pick(open[0].id, open[0].data(), true));
-
-      // 3. Nobody yet: make a placeholder if the host asked for one
-      if (!req.body?.createIfMissing) return res.json({ success: true, found: false });
-      const clean = String(req.body?.name || "").trim().slice(0, 60) || "Player";
-      const ref = db.collection("playerProfiles").doc();
-      await ref.set({
-        displayName: clean, displayNameLower: clean.toLowerCase(),
-        city: "", sports: [],
-        isImported: true, claimedBy: null, claimedAt: null,
-        stats: zeroStats(),
-        rating: 0, isProPlayer: false, isPublic: true,
-        createdAt: admin.firestore.FieldValue.serverTimestamp(),
-        createdBy: req.callerUid,
-        createdFrom: String(req.body?.from || "team"),
-      });
-      await db.collection("placeholderIndex").doc(d).set({
-        ids: admin.firestore.FieldValue.arrayUnion(ref.id),
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-      }, { merge: true });
-      return res.json({ success: true, found: true, created: true, uid: ref.id, isPlaceholder: true, displayName: clean, city: "", sport: "", photoURL: "" });
+      if (!p) return res.json({ success: true, found: false });
+      return res.json({ success: true, found: true, ...p });
     } catch (err) {
       console.error("lookupplayerbyphone error:", err);
       return res.status(500).json({ success: false, error: "Could not look up this number." });
@@ -5884,29 +6253,28 @@ How to answer:
 
         const profRef = db.collection("playerProfiles").doc(r.uid);
         const phRefs = (r.placeholderIds || []).map((id) => db.collection("playerProfiles").doc(id));
-        const phSnaps = await Promise.all(phRefs.map((x) => tx.get(x)));
-        const add = zeroStats();
+        const [meSnap, ...phSnaps] = await Promise.all([tx.get(profRef), ...phRefs.map((x) => tx.get(x))]);
         const taken = [];
+        const sources = [];
         phSnaps.forEach((s) => {
           if (!s.exists || s.data().claimedBy) return;
-          const st = s.data().stats || {};
-          STAT_KEYS.forEach((k) => { add[k] += Number(st[k] || 0); });
+          sources.push(s.data().stats || {});
           taken.push(s.ref);
         });
+        const { up } = mergeStatsUpdate((meSnap.exists && meSnap.data().stats) || {}, sources);
         taken.forEach((ref) => tx.update(ref, {
           claimedBy: r.uid, claimedAt: admin.firestore.FieldValue.serverTimestamp(),
           mergedInto: r.uid, isPublic: false,
         }));
-        const inc = {};
-        STAT_KEYS.forEach((k) => { if (add[k]) inc[`stats.${k}`] = admin.firestore.FieldValue.increment(add[k]); });
         if (taken.length) {
-          tx.update(profRef, { ...inc, mergedProfileIds: admin.firestore.FieldValue.arrayUnion(...taken.map((x) => x.id)) });
+          tx.update(profRef, { ...up, mergedProfileIds: admin.firestore.FieldValue.arrayUnion(...taken.map((x) => x.id)) });
         }
         tx.update(reqRef, { status: "approved", decidedBy: uid, decidedAt: admin.firestore.FieldValue.serverTimestamp(), mergedCount: taken.length });
-        return { ok: true, status: "approved", member: r.uid };
+        return { ok: true, status: "approved", member: r.uid, mergedIds: taken.map((x) => x.id) };
       });
 
       if (!result.ok) return res.status(result.code).json({ success: false, error: result.error });
+      if (result.mergedIds && result.mergedIds.length) await repointPlaceholders(result.mergedIds, result.member);
       sendPushToUser(result.member,
         result.status === "approved" ? "Your old matches are added!" : "Match request not approved",
         result.status === "approved"
