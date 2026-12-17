@@ -1456,7 +1456,11 @@ const offerLimiter = rateLimit({
         bookingType:   finalBookingType,
         paymentMode:   finalBookingType === "full" ? "full_payment" : "advance_payment",
         turfId,
-        turfName:      turf.name || "",
+        // Multi-court venue: keep the court in the name, so the booking,
+        // receipt, notifications and owner screens all say which court.
+        turfName:      turf.courtName ? `${turf.name || ""} · ${turf.courtName}` : (turf.name || ""),
+        courtName:     turf.courtName || null,
+        venueId:       turf.venueId || null,
         turfLocation:  turf.location || "",
         image:         Array.isArray(turf.images) && turf.images.length > 0 ? turf.images[0] : turf.image || "",
         ownerId:       turf.ownerId || null,
@@ -3273,6 +3277,96 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
     } catch (err) {
       console.error("deletemyaccount error: - server.js:3045", err);
       return res.status(500).json({ success: false, error: err.message || "Could not delete account." });
+    }
+  });
+
+  // =======================================================
+  // ⭐ POST /rate-turf
+  // Body: { bookingId, stars }   (stars = whole number 1 to 5)
+  // Auth: Firebase token of the user
+  // Only the user who made the booking can rate, only after the slot has
+  // ended, and never on a cancelled booking. One rating per user per venue
+  // (all courts of a venue share it); rating again replaces the old stars.
+  // Writes turfRatings/{venueKey_uid}, turfRatingStats/{venueKey} and
+  // ratingAvg + ratingCount on every court doc of the venue. The app shows
+  // the average only once ratingCount >= 3 (before that the turf is "New").
+  // =======================================================
+  const rateTurfLimiter = rateLimit({
+    windowMs: 10 * 60 * 1000, max: 20,
+    standardHeaders: true, legacyHeaders: false, handler: rateLimitHandler,
+  });
+
+  app.post("/rate-turf", rateTurfLimiter, requireAuth, async (req, res) => {
+    try {
+      const uid       = req.callerUid;
+      const bookingId = String(req.body?.bookingId || "").trim();
+      const stars     = Number(req.body?.stars);
+      if (!bookingId || !Number.isInteger(stars) || stars < 1 || stars > 5) {
+        return res.status(400).json({ success: false, error: "Pick 1 to 5 stars." });
+      }
+
+      const bSnap = await db.collection("bookings").doc(bookingId).get();
+      if (!bSnap.exists) return res.status(404).json({ success: false, error: "Booking not found." });
+      const booking = bSnap.data();
+      if (booking.userId !== uid) {
+        return res.status(403).json({ success: false, error: "You can only rate your own booking." });
+      }
+      if (booking.status === "cancelled") {
+        return res.status(400).json({ success: false, error: "A cancelled booking can't be rated." });
+      }
+      if (!booking.turfId || booking.tableId || booking.bookingType === "ball_machine") {
+        return res.status(400).json({ success: false, error: "Only turf bookings can be rated for now." });
+      }
+
+      const tSnap = await db.collection("turfs").doc(String(booking.turfId)).get();
+      if (!tSnap.exists) return res.status(404).json({ success: false, error: "Turf not found." });
+      const turf = tSnap.data();
+      if (turf.venueType === "snooker") {
+        return res.status(400).json({ success: false, error: "Only turf bookings can be rated for now." });
+      }
+
+      const endAt = slotEndTimeIST(booking, Number(turf.openingTime || 0) * 60);
+      if (!endAt) return res.status(400).json({ success: false, error: "Couldn't read this booking's time." });
+      if (endAt > new Date()) {
+        return res.status(400).json({ success: false, error: "You can rate once your game is over." });
+      }
+
+      // All courts of a venue share one rating
+      const venueKey = String(turf.venueId || booking.turfId);
+      let courtIds = [String(booking.turfId)];
+      if (turf.venueId) {
+        const cs = await db.collection("turfs").where("venueId", "==", turf.venueId).get();
+        courtIds = Array.from(new Set([...courtIds, ...cs.docs.map((d) => d.id)]));
+      }
+
+      const ratingRef = db.collection("turfRatings").doc(`${venueKey}_${uid}`);
+      const statsRef  = db.collection("turfRatingStats").doc(venueKey);
+      let out = { avg: 0, count: 0, updated: false };
+
+      await db.runTransaction(async (t) => {
+        const [rSnap, sSnap] = await Promise.all([t.get(ratingRef), t.get(statsRef)]);
+        const oldStars = rSnap.exists ? Number(rSnap.data().stars) || 0 : 0;
+        let sum   = sSnap.exists ? Number(sSnap.data().sum)   || 0 : 0;
+        let count = sSnap.exists ? Number(sSnap.data().count) || 0 : 0;
+        if (oldStars) sum += stars - oldStars;
+        else { sum += stars; count += 1; }
+        const avg = count ? Math.round((sum / count) * 10) / 10 : 0;
+        const now = admin.firestore.FieldValue.serverTimestamp();
+
+        t.set(ratingRef, {
+          uid, venueId: venueKey, turfId: String(booking.turfId), turfIds: courtIds,
+          turfName: turf.name || booking.turfName || "", stars, bookingId,
+          updatedAt: now, ...(rSnap.exists ? {} : { createdAt: now }),
+        }, { merge: true });
+        t.set(statsRef, { venueId: venueKey, sum, count, avg, updatedAt: now }, { merge: true });
+        courtIds.forEach((id) => t.update(db.collection("turfs").doc(id), { ratingAvg: avg, ratingCount: count }));
+        out = { avg, count, updated: !!oldStars };
+      });
+
+      return res.json({ success: true, stars, ratingAvg: out.avg, ratingCount: out.count, updated: out.updated });
+    } catch (err) {
+      console.error("rate-turf error:", err);
+      return res.status(500).json({ success: false, error: "Couldn't save your rating. Try again." });
     }
   });
 
