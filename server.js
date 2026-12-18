@@ -74,11 +74,69 @@ const offerLimiter = rateLimit({
   // =======================================================
   const EXPO_PUSH_URL = "https://exp.host/--/api/v2/push/send";
 
-  async function sendPushToUser(userId, title, body, data = {}) {
+  // ── In-app notification list (bell screen) ─────────────────────────────
+  // Every player-facing push is also saved to users/{uid}/notifications, so
+  // the bell screen still has it after the app restarts. Admin broadcasts are
+  // saved ONCE in /broadcasts (not per user). Each doc has expireAt = 10 days;
+  // a Firestore TTL policy on expireAt deletes old ones automatically.
+  // The app shows only the last 7 days.
+  const NOTIF_TTL_DAYS = 10;
+  // Owner / admin / league-host pushes are not shown on the player bell screen.
+  const NOTIF_SKIP_SCREENS = new Set([
+    "owner-bookings", "owner-gym", "owner-offers", "owner-settlement",
+    "admin-turf-requests", "claim-requests",
+  ]);
+
+  function cleanNotifTitle(title) {
+    // "🎉 Booking Confirmed!" -> "Booking Confirmed!" (the app shows its own icon)
+    return String(title || "").replace(/^[^\p{L}\p{N}₹]+/u, "").trim() || String(title || "");
+  }
+
+  function notifKind(title, data = {}) {
+    const t = String(title || "").toLowerCase();
+    if (t.includes("reminder") || t.includes("tomorrow")) return "reminder";
+    if (t.includes("refund"))                             return "refund";
+    if (t.includes("cancel"))                             return "cancelled";
+    if (t.includes("reschedul"))                          return "rescheduled";
+    if (t.includes("referral") || t.includes("your code")) return "referral";
+    if (t.includes("coin") || data.screen === "wallet")   return "coins";
+    if (t.includes("confirm") || t.includes("booked") || t.includes("active")) return "confirmed";
+    if (data.screen === "turf")                           return "turf";
+    if (data.screen === "apl")                            return "apl";
+    return "update";
+  }
+
+  // Returns the new doc id (sent in the push data so a tap can mark it read), or null.
+  async function saveUserNotification(userId, title, body, data = {}, opts = {}) {
+    try {
+      const screen = data && data.screen;
+      if (!opts.force && (!screen || NOTIF_SKIP_SCREENS.has(screen))) return null;
+      const ref = db.collection("users").doc(userId).collection("notifications").doc();
+      await ref.set({
+        title:     cleanNotifTitle(title),
+        body:      String(body || ""),
+        data:      data || {},
+        kind:      opts.kind || notifKind(title, data || {}),
+        imageUrl:  opts.imageUrl || null,
+        createdAt: admin.firestore.FieldValue.serverTimestamp(),
+        expireAt:  admin.firestore.Timestamp.fromMillis(Date.now() + NOTIF_TTL_DAYS * 86400000),
+      });
+      return ref.id;
+    } catch (e) {
+      console.error("saveUserNotification failed:", e.message);
+      return null;
+    }
+  }
+
+  async function sendPushToUser(userId, title, body, data = {}, opts = {}) {
     try {
       if (!userId) return;
       const userDoc = await db.collection("users").doc(userId).get();
       if (!userDoc.exists) return;
+
+      // Saved even when the phone has no push token, so the bell screen has it.
+      const notifId = await saveUserNotification(userId, title, body, data, opts);
+
       const token = userDoc.data()?.expoPushToken;
       if (!token || !token.startsWith("ExponentPushToken[")) return;
 
@@ -90,9 +148,10 @@ const offerLimiter = rateLimit({
           sound: "default",
           title,
           body,
-          data,
+          data: notifId ? { ...(data || {}), notifId } : (data || {}),
           channelId: "bookora-default",
           priority: "high",
+          ...(opts.imageUrl ? { richContent: { image: opts.imageUrl } } : {}),
         }),
       });
       const result = await response.json();
@@ -1229,7 +1288,35 @@ const offerLimiter = rateLimit({
   // =======================================================
   app.post("/create-order", orderLimiter, async (req, res) => {
     try {
-      const { turfId, slots, dateString, userId, bookingType, promoId, promoCode, discount, usePcoins, useVcoins } = req.body;
+      const { turfId, slots, dateString, bookingType, promoId, promoCode, usePcoins, useVcoins } = req.body;
+
+      // ── Who is booking: taken from the login token, never from the body ──
+      // New app versions send "Authorization: Bearer <token>". The booking,
+      // coins and promo limits then belong to the token's user, whatever
+      // userId the body says. Old app versions send no token: they can still
+      // book, but can't spend coins (the body's userId could be anyone's).
+      // Set REQUIRE_ORDER_TOKEN=1 on Render once most users have updated, to
+      // refuse orders without a token altogether.
+      // 200 + success:false on purpose: the app then shows the sentence alone.
+      let userId = null;
+      let tokenUser = false;
+      const authToken = String(req.headers["authorization"] || "").replace("Bearer ", "").trim();
+      if (authToken) {
+        try {
+          userId = (await admin.auth().verifyIdToken(authToken)).uid;
+          tokenUser = true;
+        } catch {
+          return res.json({ success: false, error: "Your login has expired. Please log out and log in again, then book." });
+        }
+      } else {
+        if (process.env.REQUIRE_ORDER_TOKEN === "1") {
+          return res.json({ success: false, needsUpdate: true, error: "Please update PlayOn to book." });
+        }
+        userId = req.body.userId ? String(req.body.userId) : null;
+        if (Number(usePcoins || 0) > 0 || Number(useVcoins || 0) > 0) {
+          return res.json({ success: false, needsUpdate: true, error: "Please update PlayOn to use your coins. You can still book without coins." });
+        }
+      }
 
       if (!turfId || !dateString) return res.status(400).json({ error: "turfId and dateString required" });
       if (!Array.isArray(slots) || slots.length === 0) return res.status(400).json({ error: "slots required" });
@@ -1392,7 +1479,55 @@ const offerLimiter = rateLimit({
       const originalAmount = totalAmount;
       if (offerDiscount > 0) totalAmount = totalAmount - offerDiscount;
 
-      const promoDiscount = offerDiscount > 0 ? 0 : Math.max(Number(discount || 0), 0);
+      // ── Promo code: the server works the discount out itself ──
+      // Never take a discount amount from the app (anyone could send ₹9999
+      // off). No promoId = no discount. With a promoId, the same checks as
+      // /validate-promo run again here, and the amount is recalculated the
+      // same way /verify-payment re-checks it (percent of the total).
+      let promoDiscount = 0;
+      let appliedPromoId = null;
+      let appliedPromoCode = null;
+      if (offerDiscount === 0 && promoId) {
+        const promoSnap = await db.collection("promoCodes").doc(String(promoId)).get();
+        const promo = promoSnap.exists ? promoSnap.data() : null;
+        const promoFail = (msg) => res.json({ success: false, promoInvalid: true, error: msg });   // 200: app shows the sentence alone
+        if (!promo || promo.active === false) return promoFail("This promo code is no longer valid. Please remove it and try again.");
+        const pNow  = new Date();
+        const pFrom = promo.validFrom?.toDate ? promo.validFrom.toDate() : new Date(promo.validFrom);
+        const pTo   = promo.validTo?.toDate   ? promo.validTo.toDate()   : new Date(promo.validTo);
+        if (pNow < pFrom || pNow > pTo) return promoFail("This promo code has expired. Please remove it and try again.");
+        if (promo.totalUses > 0 && promo.usedCount >= promo.totalUses) return promoFail("This promo code has reached its usage limit.");
+        if (Array.isArray(promo.applicableTurfs) && promo.applicableTurfs.length > 0 && !promo.applicableTurfs.includes(turfId)) {
+          return promoFail("This promo code is not valid for this turf.");
+        }
+        if (promo.paymentType && promo.paymentType !== "both" && promo.paymentType !== finalBookingType) {
+          return promoFail(`This promo is only valid for ${promo.paymentType === "full" ? "full payment" : "advance payment"} bookings.`);
+        }
+        if (promo.minBookingAmount > 0 && totalAmount < promo.minBookingAmount) {
+          return promoFail(`Minimum booking amount of ₹${promo.minBookingAmount} required for this promo.`);
+        }
+        if (promo.perUserLimit > 0) {
+          if (!userId) return promoFail("Please log in to use a promo code.");
+          const usageSnap = await db.collection("promoUsage")
+            .where("promoId", "==", String(promoId)).where("userId", "==", userId).get();
+          if (usageSnap.size >= promo.perUserLimit) return promoFail("You have already used this promo code.");
+        }
+        let d = 0;
+        if (promo.type === "flat") d = Number(promo.value);
+        else if (promo.type === "percent") {
+          d = Math.round((totalAmount * Number(promo.value)) / 100);
+          if (promo.maxDiscount > 0) d = Math.min(d, promo.maxDiscount);
+        }
+        promoDiscount    = Math.max(Math.min(Number(d) || 0, totalAmount), 0);
+        // Rounding: if the app's number is within ₹1 of ours, keep the app's,
+        // so the price the player saw doesn't jump by ₹1 (verify allows ₹1 too).
+        const appDiscount = Number(req.body.discount);
+        if (Number.isFinite(appDiscount) && appDiscount >= 0 && Math.abs(appDiscount - promoDiscount) <= 1) {
+          promoDiscount = Math.min(appDiscount, totalAmount);
+        }
+        appliedPromoId   = String(promoId);
+        appliedPromoCode = promo.code || promoCode || null;
+      }
 
       let advanceAmount = 0;
   if (finalBookingType === "full") {
@@ -1417,7 +1552,7 @@ const offerLimiter = rateLimit({
   let pcoinsToUse = 0;
   let vcoinsToUse = 0;
 
-  if ((requestedPcoins > 0 || requestedVcoins > 0) && userId && offerDiscount === 0) {
+  if ((requestedPcoins > 0 || requestedVcoins > 0) && tokenUser && userId && offerDiscount === 0) {
     const [pcWalletSnap, vcWalletSnap] = await Promise.all([
       requestedPcoins > 0
         ? db.collection("pcoinWallets").doc(userId).get()
@@ -1478,8 +1613,8 @@ const offerLimiter = rateLimit({
         paymentStatus: "pending",
         verificationStatus:    "pending",
         ownerSettlementStatus: "pending",
-        promoId:    offerDiscount > 0 ? null : (promoId || null),
-        promoCode:  offerDiscount > 0 ? null : (promoCode || null),
+        promoId:    appliedPromoId,
+        promoCode:  appliedPromoCode,
       discount:       promoDiscount,
         originalAmount,
         offerId:        offerDiscount > 0 ? bestOffer.offerId : null,
@@ -2020,9 +2155,22 @@ const offerLimiter = rateLimit({
   // =======================================================
   app.post("/cancel-booking", cancelLimiter, async (req, res) => {
     try {
-      const { bookingId, userId, reason } = req.body;
-      if (!bookingId || !userId) {
-        return res.status(400).json({ success: false, error: "bookingId and userId are required" });
+      // The user is taken from the login token, never from the body:
+      // booking ids and user ids can be seen by others, so a body userId
+      // alone would let anyone cancel anyone's booking.
+      const authToken = String(req.headers["authorization"] || "").replace("Bearer ", "").trim();
+      if (!authToken) {
+        return res.status(401).json({ success: false, error: "Please log in again to cancel this booking." });
+      }
+      let userId;
+      try {
+        userId = (await admin.auth().verifyIdToken(authToken)).uid;
+      } catch {
+        return res.status(401).json({ success: false, error: "Your login has expired. Please log out and log in again." });
+      }
+      const { bookingId, reason } = req.body;
+      if (!bookingId) {
+        return res.status(400).json({ success: false, error: "bookingId is required" });
       }
 
       const bookingRef = db.collection("bookings").doc(bookingId);
@@ -2050,29 +2198,36 @@ const offerLimiter = rateLimit({
       const cancellationWindowHours = await getCancellationWindowHours();
       const slots = booking.selectedSlots || [];
       if (slots.length > 0 && cancellationWindowHours > 0) {
-        const firstSlot = String(slots[0]);
-        const startPart = firstSlot.split(" - ")[0]?.trim();
-        if (startPart) {
-          const match = startPart.match(/(\d{1,2})(?::(\d{2}))?\s*(AM|PM)/i);
-          if (match) {
-            let h = parseInt(match[1]);
-            const min    = parseInt(match[2] || "0");
-            const period = match[3].toUpperCase();
-            if (period === "PM" && h !== 12) h += 12;
-            if (period === "AM" && h === 12) h = 0;
-            const slotStartHour = h + min / 60;
-            const lateDay = Number(turf?.closingTime ?? 24) > 24 && slotStartHour < Number(turf?.openingTime || 0) ? 1 : 0;
-            const slotMs = Date.UTC(bookingDate.getFullYear(), bookingDate.getMonth(), bookingDate.getDate() + lateDay,
-                                    h, min, 0) - 330 * 60 * 1000;   // India time
-            const hoursUntilSlot = (slotMs - Date.now()) / (1000 * 60 * 60);
-            if (hoursUntilSlot < cancellationWindowHours) {
-              return res.status(400).json({
-                success: false,
-                error: `Cancellations are not allowed within ${cancellationWindowHours} hours of the slot start time`,
-                hoursUntilSlot: Math.round(hoursUntilSlot * 10) / 10,
-                requiredHours: cancellationWindowHours,
-              });
-            }
+        // Earliest start of all booked slots (slots may be saved out of order).
+        // Late-night slots (before opening, on turfs open past midnight) count
+        // as the next day — same rule the app uses for "Free cancel till".
+        const openH  = Number(turf?.openingTime || 0);
+        const lateOk = Number(turf?.closingTime ?? 24) > 24;
+        let startMin = Infinity;
+        for (const sl of slots) {
+          const startPart = String(sl).split(" - ")[0]?.trim();
+          const match = startPart && startPart.match(/(\d{1,2})(?::(\d{2}))?\s*(AM|PM)/i);
+          if (!match) continue;
+          let h = parseInt(match[1]);
+          const min    = parseInt(match[2] || "0");
+          const period = match[3].toUpperCase();
+          if (period === "PM" && h !== 12) h += 12;
+          if (period === "AM" && h === 12) h = 0;
+          let m = h * 60 + min;
+          if (lateOk && h + min / 60 < openH) m += 1440;
+          if (m < startMin) startMin = m;
+        }
+        if (isFinite(startMin)) {
+          const slotMs = Date.UTC(bookingDate.getFullYear(), bookingDate.getMonth(), bookingDate.getDate(),
+                                  0, startMin, 0) - 330 * 60 * 1000;   // India time
+          const hoursUntilSlot = (slotMs - Date.now()) / (1000 * 60 * 60);
+          if (hoursUntilSlot < cancellationWindowHours) {
+            return res.status(400).json({
+              success: false,
+              error: `Cancellations are not allowed within ${cancellationWindowHours} hours of the slot start time`,
+              hoursUntilSlot: Math.round(hoursUntilSlot * 10) / 10,
+              requiredHours: cancellationWindowHours,
+            });
           }
         }
       }
@@ -2269,6 +2424,9 @@ const offerLimiter = rateLimit({
             vcoinPending: 0,
             pcoinsRedeemed: 0,   // NEW — zeroed so this can't be double-refunded
             vcoinsRedeemed: 0,   // NEW
+            // Receipt shows "N coins back in your wallet" from these
+            pcoinsReturned: pcoinsRedeemed,
+            vcoinsReturned: vcoinsRedeemed,
             coinStatus:   "cancelled",
           }).catch(() => {});
           console.log(`🪙 Coins reversed: pcoin=${pcoinPending} vcoin=${vcoinPending} pcoinRefunded=${pcoinsRedeemed} vcoinRefunded=${vcoinsRedeemed} bookingId=${bookingId} - server.js:2150`);
@@ -2479,6 +2637,7 @@ const offerLimiter = rateLimit({
           await bookingRef.update({
             pcoinPending: 0, vcoinPending: 0,
             pcoinsRedeemed: 0, vcoinsRedeemed: 0,
+            pcoinsReturned: pcoinsRedeemed, vcoinsReturned: vcoinsRedeemed,
             coinStatus: "cancelled",
           }).catch(() => {});
         }
@@ -2695,6 +2854,7 @@ const offerLimiter = rateLimit({
         await bookingRef.update({
           pcoinPending: 0, vcoinPending: 0,
           pcoinsRedeemed: 0, vcoinsRedeemed: 0,   // NEW — zeroed so this can't be double-refunded
+          pcoinsReturned: pcoinsRedeemed, vcoinsReturned: vcoinsRedeemed,
           coinStatus: "cancelled",
         }).catch(() => {});
       }
@@ -2946,7 +3106,13 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
   app.get("/refund-status/:bookingId", refundStatusLimiter, async (req, res) => {
     try {
       const { bookingId } = req.params;
-      const { userId }   = req.query;
+      // New app sends the login token; older apps only send ?userId=.
+      let userId = req.query.userId ? String(req.query.userId) : "";
+      const bearer = String(req.headers["authorization"] || "").replace("Bearer ", "").trim();
+      if (bearer) {
+        try { userId = (await admin.auth().verifyIdToken(bearer)).uid; }
+        catch { return res.status(401).json({ success: false, error: "Your login has expired. Please log in again." }); }
+      }
       if (!bookingId || !userId) return res.status(400).json({ success: false, error: "bookingId and userId required" });
 
       const bookingDoc = await db.collection("bookings").doc(bookingId).get();
@@ -2958,7 +3124,9 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
         try {
           const refund = await razorpay.payments.fetchRefund(booking.paymentId, booking.refundId);
           return res.json({
-            success: true, refundId: refund.id, refundStatus: refund.status,
+            // Razorpay "pending" = refund created, money on its way (our "initiated")
+            success: true, refundId: refund.id,
+            refundStatus: refund.status === "pending" ? "initiated" : refund.status,
             refundAmount: refund.amount / 100, processedAt: refund.created_at,
           });
         } catch (e) { /* fall through to Firestore data */ }
@@ -3220,6 +3388,57 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
   });
 
 
+  // ── Sign in with Apple: revoke on account delete (Apple rule 5.1.1(v)) ──
+  // Needs Render env vars (from Apple Developer > Keys, "Sign in with Apple" key):
+  //   APPLE_TEAM_ID      e.g. 22B27S5HQ7
+  //   APPLE_KEY_ID       the 10-character Key ID
+  //   APPLE_PRIVATE_KEY  full text of the AuthKey_XXXX.p8 file (\n allowed)
+  //   APPLE_CLIENT_ID    app bundle id: com.playonnew.app
+  // If any is missing we just skip the revoke; the account is still deleted.
+  function appleClientSecret() {
+    const teamId = process.env.APPLE_TEAM_ID;
+    const keyId = process.env.APPLE_KEY_ID;
+    const clientId = process.env.APPLE_CLIENT_ID || "com.playonnew.app";
+    const pk = (process.env.APPLE_PRIVATE_KEY || "").replace(/\\n/g, "\n");
+    if (!teamId || !keyId || !pk) return null;
+    const b64 = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
+    const now = Math.floor(Date.now() / 1000);
+    const head = b64({ alg: "ES256", kid: keyId });
+    const body = b64({ iss: teamId, iat: now, exp: now + 300, aud: "https://appleid.apple.com", sub: clientId });
+    const sig = crypto.sign("sha256", Buffer.from(`${head}.${body}`), { key: pk, dsaEncoding: "ieee-p1363" });
+    return { clientId, secret: `${head}.${body}.${sig.toString("base64url")}` };
+  }
+
+  async function revokeAppleLogin(authCode) {
+    if (!authCode) return "no-code";
+    const cs = appleClientSecret();
+    if (!cs) return "no-config";
+    const post = async (url, o) => {
+      const r = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams(o).toString(),
+        signal: AbortSignal.timeout(10000),
+      });
+      const txt = await r.text();
+      if (!r.ok) throw new Error(`Apple ${r.status}: ${txt.slice(0, 200)}`);
+      try { return JSON.parse(txt || "{}"); } catch { return {}; }
+    };
+    // 1) one-time code -> refresh token
+    const tok = await post("https://appleid.apple.com/auth/token", {
+      client_id: cs.clientId, client_secret: cs.secret, code: String(authCode), grant_type: "authorization_code",
+    });
+    const refresh = tok.refresh_token;
+    const access = tok.access_token;
+    if (!refresh && !access) return "no-token";
+    // 2) revoke it
+    await post("https://appleid.apple.com/auth/revoke", {
+      client_id: cs.clientId, client_secret: cs.secret,
+      token: refresh || access, token_type_hint: refresh ? "refresh_token" : "access_token",
+    });
+    return "revoked";
+  }
+
   //delete user setion button //
 
   app.delete("/delete-my-account", async (req, res) => {
@@ -3269,7 +3488,17 @@ app.post("/mark-settlement-paid", adminActionLimiter, requireAdminOrOwner, async
       // 4) Delete the Firestore user document
       await userRef.delete().catch(() => {});
   
-      // 5) Delete the Firebase Auth account (this signs them out everywhere)
+      // 5) Apple accounts: cancel the Apple login too (best-effort, never blocks)
+      if (decoded.firebase?.sign_in_provider === "apple.com" || (req.body && req.body.appleAuthCode)) {
+        try {
+          const r = await revokeAppleLogin(req.body && req.body.appleAuthCode);
+          console.log(`🍎 Apple revoke for ${uid}: ${r}`);
+        } catch (e) {
+          console.warn(`🍎 Apple revoke failed for ${uid}:`, e.message);
+        }
+      }
+
+      // 6) Delete the Firebase Auth account (this signs them out everywhere)
       await admin.auth().deleteUser(uid);
   
       console.log(`🗑️ Account selfdeleted: ${uid} - server.js:3042`);
@@ -5387,7 +5616,7 @@ How to answer:
       if (!title || !body) return res.status(400).json({ success: false, error: "title and body are required" });
 
       if (userId) {
-        await sendPushToUser(userId, title, body, data || {});
+        await sendPushToUser(userId, title, body, data || {}, { force: true, imageUrl: imageUrl || null });
         return res.json({ success: true, message: "Notification sent to user" });
       }
 
@@ -5398,18 +5627,47 @@ How to answer:
         const wSnap = await db.collection("cityWaitlist").where("cityKey", "==", String(waitlistCity)).get();
         const uids = [...new Set(wSnap.docs.map((d) => d.data().uid).filter(Boolean))];
         const docs = await Promise.all(uids.map((uid) => db.collection("users").doc(uid).get()));
-        users = docs.filter((d) => d.exists).map((d) => d.data());
+        users = docs.filter((d) => d.exists).map((d) => ({ ...d.data(), uid: d.id }));
       } else {
         let q = db.collection("users");
         if (role) q = q.where("role", "==", role);
         const snap = await q.get();
-        users = snap.docs.map((d) => d.data());
+        users = snap.docs.map((d) => ({ ...d.data(), uid: d.id }));
         // 🏙️ City filter (empty / missing / ["all"] = everyone, as before)
         const list = Array.isArray(cityIds) ? cityIds.map(String) : [];
         if (list.length && !list.includes("all")) {
           users = users.filter((u) =>
             u.cityId ? list.includes(u.cityId) : list.includes("coming_soon") && !!u.city
           );
+        }
+      }
+
+      // ── Save for the bell screen ──
+      // Waitlist: a few people, one doc each. Everyone else: ONE shared doc in
+      // /broadcasts with the same role / city filter; the app checks the filter.
+      let pushData = data || {};
+      if (waitlistCity) {
+        await Promise.allSettled(users.map((u) => u.uid
+          ? saveUserNotification(u.uid, title, body, data || {}, { force: true, kind: "offer", imageUrl: imageUrl || null })
+          : null));
+      } else {
+        try {
+          const cityList = Array.isArray(cityIds) ? cityIds.map(String) : [];
+          const bRef = db.collection("broadcasts").doc();
+          await bRef.set({
+            title:     cleanNotifTitle(title),
+            body:      String(body),
+            data:      data || {},
+            kind:      "offer",
+            imageUrl:  imageUrl || null,
+            role:      role || null,
+            cityIds:   cityList.length && !cityList.includes("all") ? cityList : null,
+            createdAt: admin.firestore.FieldValue.serverTimestamp(),
+            expireAt:  admin.firestore.Timestamp.fromMillis(Date.now() + NOTIF_TTL_DAYS * 86400000),
+          });
+          pushData = { ...(data || {}), broadcastId: bRef.id };
+        } catch (e) {
+          console.error("broadcast save failed:", e.message);
         }
       }
 
@@ -5421,7 +5679,7 @@ How to answer:
             method: "POST",
             headers: { Accept: "application/json", "Content-Type": "application/json" },
             body: JSON.stringify({
-              to: u.expoPushToken, sound: "default", title, body, data: data || {},
+              to: u.expoPushToken, sound: "default", title, body, data: pushData,
               channelId: "bookora-default", priority: "high",
               ...(imageUrl ? { richContent: { image: imageUrl } } : {}),
             }),
